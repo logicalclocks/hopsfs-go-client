@@ -24,6 +24,29 @@ func (c *Client) Chmod(name string, perm os.FileMode) error {
 	return nil
 }
 
+// CheckAccess returns nil when the client's user may access the named file or
+// directory with mode, any combination of 0o4 (read), 0o2 (write) and 0o1
+// (execute). A denial wraps os.ErrPermission, a missing path os.ErrNotExist,
+// and a mode with any other bit os.ErrInvalid, without calling the namenode.
+func (c *Client) CheckAccess(name string, mode os.FileMode) error {
+	if mode&^0o7 != 0 {
+		return &os.PathError{"check access", name, os.ErrInvalid}
+	}
+	req := &hdfs.CheckAccessRequestProto{
+		Path: proto.String(name),
+		// FsActionProto numbers each action by its rwx bits: NONE is 0, PERM_ALL is 7.
+		Mode: hdfs.AclEntryProto_FsActionProto(mode).Enum(),
+	}
+	resp := &hdfs.CheckAccessResponseProto{}
+
+	err := c.namenode.Execute("checkAccess", req, resp)
+	if err != nil {
+		return &os.PathError{"check access", name, interpretException(err)}
+	}
+
+	return nil
+}
+
 // Chown changes the user and group of the file. Unlike os.Chown, this takes
 // a string username and group (since that's what HDFS uses.)
 //
