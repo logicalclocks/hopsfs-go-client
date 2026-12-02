@@ -5,9 +5,35 @@ import (
 	"testing"
 	"time"
 
+	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestFileInfoModeLeavesOutNamenodeFlags(t *testing.T) {
+	const aclBit, encryptedBit = 1 << 12, 1 << 13
+	tests := []struct {
+		name     string
+		fileType hdfs.HdfsFileStatusProto_FileType
+		perm     uint32
+		want     os.FileMode
+	}{
+		{"encrypted file", hdfs.HdfsFileStatusProto_IS_FILE, encryptedBit | 0777, 0777},
+		{"file with an ACL", hdfs.HdfsFileStatusProto_IS_FILE, aclBit | 0640, 0640},
+		{"encrypted dir with an ACL", hdfs.HdfsFileStatusProto_IS_DIR, encryptedBit | aclBit | 0750, os.ModeDir | 0750},
+		{"encrypted sticky dir", hdfs.HdfsFileStatusProto_IS_DIR, encryptedBit | 01777, os.ModeDir | 01777},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fi := newFileInfo(&hdfs.HdfsFileStatusProto{
+				FileType:   tt.fileType.Enum(),
+				Permission: &hdfs.FsPermissionProto{Perm: proto.Uint32(tt.perm)},
+			}, "/f")
+			assert.Equal(t, tt.want, fi.Mode())
+		})
+	}
+}
 
 func TestStat(t *testing.T) {
 	client := getClient(t)
