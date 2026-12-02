@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/colinmarc/hdfs/v2/hadoopconf"
@@ -41,8 +42,10 @@ type Client struct {
 	leaderNamenode *rpc.NamenodeConnection
 	options        ClientOptions
 
-	defaults      *hdfs.FsServerDefaultsProto
-	encryptionKey *hdfs.DataEncryptionKeyProto
+	defaults *hdfs.FsServerDefaultsProto
+
+	encryptionKeyLock sync.Mutex
+	encryptionKey     *hdfs.DataEncryptionKeyProto
 
 	http *http.Client
 }
@@ -433,8 +436,17 @@ func (c *Client) CopyToRemote(src string, dst string) error {
 	return remote.Close()
 }
 
-func (c *Client) fetchDataEncryptionKey() (*hdfs.DataEncryptionKeyProto, error) {
-	if c.encryptionKey != nil {
+// fetchDataEncryptionKey returns the cached data encryption key, and asks the
+// namenode for a new one when there is none, the cached one has expired, or
+// the cached one is unknown, a key a datanode did not know. Concurrent
+// callers wait for one request.
+func (c *Client) fetchDataEncryptionKey(unknown *hdfs.DataEncryptionKeyProto) (*hdfs.DataEncryptionKeyProto, error) {
+	c.encryptionKeyLock.Lock()
+	defer c.encryptionKeyLock.Unlock()
+
+	// The expiry date is in milliseconds since the epoch.
+	if c.encryptionKey != nil && c.encryptionKey != unknown &&
+		int64(c.encryptionKey.GetExpiryDate()) >= time.Now().UnixMilli() {
 		return c.encryptionKey, nil
 	}
 
@@ -464,21 +476,40 @@ func (c *Client) wrapDatanodeDial(dc dialContext, token *hadoop.TokenProto) (dia
 	}
 
 	if wrap {
-		key, err := c.fetchDataEncryptionKey()
-		if err != nil {
-			return nil, err
-		}
+		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+			key, err := c.fetchDataEncryptionKey(nil)
+			if err != nil {
+				return nil, err
+			}
 
-		return (&transfer.SaslDialer{
-			DialFunc:                  dc,
-			Key:                       key,
-			Token:                     token,
-			EnforceQop:                c.options.DataTransferProtection,
-			SkipSaslOnPrivilegedPorts: c.options.skipSaslForPrivilegedDatanodePorts,
-		}).DialContext, nil
+			conn, err := c.saslDial(ctx, dc, token, key, network, addr)
+			if errors.Is(err, transfer.ErrUnknownEncryptionKey) {
+				// The datanode refuses the key in the handshake, before any
+				// block operation is sent, so dialing again repeats nothing.
+				key, err = c.fetchDataEncryptionKey(key)
+				if err != nil {
+					return nil, err
+				}
+
+				conn, err = c.saslDial(ctx, dc, token, key, network, addr)
+			}
+
+			return conn, err
+		}, nil
 	}
 
 	return dc, nil
+}
+
+func (c *Client) saslDial(ctx context.Context, dc dialContext, token *hadoop.TokenProto,
+	key *hdfs.DataEncryptionKeyProto, network, addr string) (net.Conn, error) {
+	return (&transfer.SaslDialer{
+		DialFunc:                  dc,
+		Key:                       key,
+		Token:                     token,
+		EnforceQop:                c.options.DataTransferProtection,
+		SkipSaslOnPrivilegedPorts: c.options.skipSaslForPrivilegedDatanodePorts,
+	}).DialContext(ctx, network, addr)
 }
 
 // executeWithLeaderFallback sends an rpc call to the client's namenode and,
