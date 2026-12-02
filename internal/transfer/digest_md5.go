@@ -1,12 +1,15 @@
 package transfer
 
 import (
+	"bytes"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 
@@ -26,6 +29,36 @@ var macMsgType = [2]byte{0x00, 0x01}
 type digestMD5Conn interface {
 	net.Conn
 	decode(input []byte) ([]byte, error)
+}
+
+// readRecord reads one length-prefixed record from r and leaves its decoded
+// plaintext in buf. On error buf is left empty.
+func readRecord(r io.Reader, buf *bytes.Buffer, decode func([]byte) ([]byte, error)) error {
+	buf.Reset()
+
+	var length int32
+	err := binary.Read(r, binary.BigEndian, &length)
+	if err != nil {
+		return err
+	}
+
+	_, err = io.CopyN(buf, r, int64(length))
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		buf.Reset()
+		return err
+	}
+
+	decoded, err := decode(buf.Bytes())
+	if err != nil {
+		buf.Reset()
+		return err
+	}
+
+	buf.Truncate(len(decoded))
+	return nil
 }
 
 // digestMD5Handshake represents the negotiation state in a token-digestmd5
