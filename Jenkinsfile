@@ -17,8 +17,12 @@ pipeline {
         timeout(time: 90, unit: 'MINUTES')
     }
     parameters {
-        string(name: 'sha1', defaultValue: '', description: 'Commit to build; ci/jenkins-run.sh sets it.')
-        string(name: 'PR_NUMBER', defaultValue: '', description: 'Pull request of the commit; empty for a push.')
+        string(name: 'sha1', defaultValue: 'master', description: '''Required. What to build; pull request runs fill it in. Examples:
+master: the latest commit on master.
+origin/pr-merge/58: pull request 58 merged into master, what the pull request check builds.
+origin/pr/58: the last commit of pull request 58, not merged.
+8547899a98318bae911fcfdc2841a5eb2456fad3: one exact commit (full hash), which must be on master or in a pull request.''')
+        string(name: 'PR_NUMBER', defaultValue: '', description: '''Optional. Only a label on the build: the pull request the run is for. Example: 58. Leave empty when building by hand.''')
     }
     environment {
         STANDALONE_REPO = 'https://github.com/smkniazi/hopsfs-standalone.git'
