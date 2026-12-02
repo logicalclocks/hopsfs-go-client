@@ -17,11 +17,18 @@ import (
 )
 
 const (
-	saslIntegrityPrefixLength = 4
-	macDataLen                = 4
-	macHMACLen                = 10
-	macMsgTypeLen             = 2
-	macSeqNumLen              = 4
+	macDataLen    = 4
+	macHMACLen    = 10
+	macMsgTypeLen = 2
+	macSeqNumLen  = 4
+
+	macTrailerLen = macHMACLen + macMsgTypeLen + macSeqNumLen
+
+	// maxProtectedRecordLength is the largest packet plus the trailer: the
+	// DataNode wraps each write, at most one packet, as one record. The 16 MiB
+	// packet limit covers the payload and header lengths, not the 2-byte
+	// header length field.
+	maxProtectedRecordLength = 16<<20 + 2 + macTrailerLen
 )
 
 var macMsgType = [2]byte{0x00, 0x01}
@@ -40,6 +47,9 @@ func readRecord(r io.Reader, buf *bytes.Buffer, decode func([]byte) ([]byte, err
 	err := binary.Read(r, binary.BigEndian, &length)
 	if err != nil {
 		return err
+	}
+	if length < macTrailerLen || length > maxProtectedRecordLength {
+		return fmt.Errorf("%w: record of %d bytes, expected %d to %d", errInvalidResponse, length, macTrailerLen, maxProtectedRecordLength)
 	}
 
 	_, err = io.CopyN(buf, r, int64(length))

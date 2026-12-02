@@ -22,6 +22,10 @@ const (
 
 var errInvalidResponse = errors.New("invalid response from datanode")
 
+// maxPrefixedMessageLength bounds the varint-prefixed messages read from a
+// DataNode: SASL handshake replies, op responses and pipeline acks.
+const maxPrefixedMessageLength = 1 << 20
+
 func makePrefixedMessage(msg proto.Message) ([]byte, error) {
 	msgBytes, err := proto.Marshal(msg)
 	if err != nil {
@@ -43,6 +47,9 @@ func readPrefixedMessage(r io.Reader, msg proto.Message) error {
 	}
 
 	respLength, varintLength := binary.Uvarint(varintBytes)
+	if respLength > maxPrefixedMessageLength {
+		return fmt.Errorf("%w: message of %d bytes exceeds the %d byte limit", errInvalidResponse, respLength, maxPrefixedMessageLength)
+	}
 
 	// The latter case happens if the datanode sent us an empty message, and
 	// it we read too many bytes from the conn (i.e., we read bytes from the

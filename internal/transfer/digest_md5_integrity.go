@@ -108,7 +108,7 @@ func (d *digestMD5IntegrityConn) Read(b []byte) (int, error) {
 // copied to a new slice before calling decode again
 func (d *digestMD5IntegrityConn) decode(input []byte) ([]byte, error) {
 	inputLen := len(input)
-	if inputLen < saslIntegrityPrefixLength {
+	if inputLen < macTrailerLen {
 		return nil, fmt.Errorf("Input length smaller than the integrity prefix")
 	}
 

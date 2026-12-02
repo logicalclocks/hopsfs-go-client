@@ -87,7 +87,7 @@ func (d *digestMD5PrivacyConn) Read(b []byte) (int, error) {
 
 func (d *digestMD5PrivacyConn) decode(input []byte) (out []byte, err error) {
 	inputLen := len(input)
-	if inputLen < saslIntegrityPrefixLength {
+	if inputLen < macTrailerLen {
 		return nil, errors.New("invalid response from datanode: bad response length")
 	}
 

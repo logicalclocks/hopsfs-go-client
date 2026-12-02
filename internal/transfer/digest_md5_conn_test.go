@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -296,5 +297,58 @@ func TestDigestMD5ConnDeadline(t *testing.T) {
 			require.True(t, errors.As(err, &netErr), "%v", err)
 			assert.True(t, netErr.Timeout())
 		})
+	}
+}
+
+func recordLength(length int32) []byte {
+	b := make([]byte, macDataLen)
+	binary.BigEndian.PutUint32(b, uint32(length))
+	return b
+}
+
+func TestDigestMD5ConnRecordLength(t *testing.T) {
+	body := make([]byte, 64)
+	for _, tc := range digestMD5Conns {
+		for _, length := range []int32{-1, 0, macTrailerLen - 1, maxProtectedRecordLength + 1, -1 << 31} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, length), func(t *testing.T) {
+				r := bytes.NewReader(append(recordLength(length), body...))
+				client := tc.client(streamConn{r: r})
+
+				var err error
+				assert.NotPanics(t, func() { _, err = client.Read(make([]byte, 16)) })
+				assert.ErrorIs(t, err, errInvalidResponse)
+				assert.Equal(t, len(body), r.Len(), "the record must not be read")
+			})
+		}
+
+		// A length in range is read: the record is then incomplete or fails
+		// its check. largestPacket is the Java PacketReceiver's limit on the
+		// payload and header lengths plus the 2-byte header length field.
+		const largestPacket = 16<<20 + 2
+		for _, length := range []int32{macTrailerLen, largestPacket + macTrailerLen} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, length), func(t *testing.T) {
+				r := bytes.NewReader(append(recordLength(length), make([]byte, macTrailerLen)...))
+				client := tc.client(streamConn{r: r})
+
+				_, err := client.Read(make([]byte, 16))
+				require.Error(t, err)
+				assert.NotErrorIs(t, err, errInvalidResponse)
+				assert.Equal(t, 0, r.Len())
+			})
+		}
+	}
+}
+
+func TestDigestMD5ConnDecodeShort(t *testing.T) {
+	for _, tc := range digestMD5Conns {
+		for size := 0; size < macTrailerLen; size++ {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, size), func(t *testing.T) {
+				client := tc.client(streamConn{})
+
+				var err error
+				assert.NotPanics(t, func() { _, err = client.decode(make([]byte, size)) })
+				assert.Error(t, err)
+			})
+		}
 	}
 }
