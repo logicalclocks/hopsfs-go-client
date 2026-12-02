@@ -21,8 +21,8 @@ pipeline {
         string(name: 'PR_NUMBER', defaultValue: '', description: 'Pull request of the commit; empty for a push.')
     }
     environment {
-        STANDALONE_REPO = 'https://github.com/logicalclocks/hopsfs-standalone.git'
-        STANDALONE_BRANCH = 'main'
+        STANDALONE_REPO = 'https://github.com/smkniazi/hopsfs-standalone.git'
+        STANDALONE_BRANCH = 'HOPSFS-473'
         STANDALONE_DIR = "${WORKSPACE}@hopsfs-standalone"
         HOPSFS_CI = "${WORKSPACE}@hopsfs-standalone/ci/hopsfs-ci.sh"
         HOPSFS_CI_SUFFIX = "ci_${env.JOB_BASE_NAME.replaceAll('[^a-zA-Z0-9]', '').toLowerCase()}"
