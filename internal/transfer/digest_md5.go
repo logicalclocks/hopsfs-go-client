@@ -79,6 +79,10 @@ type digestMD5Handshake struct {
 	hostname string
 	service  string
 
+	// requiredQop, if set, is the only qop the client accepts; otherwise the
+	// DataNode's first one is used.
+	requiredQop string
+
 	token *sasl.Challenge
 
 	cnonce string
@@ -91,6 +95,17 @@ func (d *digestMD5Handshake) challengeStep1(challenge []byte) ([]byte, error) {
 	d.token, err = sasl.ParseChallenge(challenge)
 	if err != nil {
 		return nil, err
+	}
+
+	if d.requiredQop != "" {
+		offered := false
+		for _, qop := range d.token.Qop {
+			offered = offered || qop == d.requiredQop
+		}
+		if !offered {
+			return nil, fmt.Errorf("negotiating data protection: qop %s not offered: %v", d.requiredQop, d.token.Qop)
+		}
+		d.token.Qop = sasl.Qops{d.requiredQop}
 	}
 
 	d.cnonce, err = genCnonce()
@@ -113,13 +128,12 @@ func (d *digestMD5Handshake) challengeStep1(challenge []byte) ([]byte, error) {
 
 // challengeStep2 implements step two of RFC 2831.
 func (d *digestMD5Handshake) challengeStep2(challenge []byte) error {
-	rspauth := strings.Split(string(challenge), "=")
-
-	if rspauth[0] != "rspauth" {
+	rspauth, ok := strings.CutPrefix(string(challenge), "rspauth=")
+	if !ok {
 		return fmt.Errorf("rspauth not in '%s'", string(challenge))
 	}
 
-	if rspauth[1] != d.compute(false) {
+	if rspauth != d.compute(false) {
 		return errors.New("rspauth did not match digest")
 	}
 

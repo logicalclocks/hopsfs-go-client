@@ -96,7 +96,11 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 
 	// If the server defaults have EncryptDataTransfer set but the encryption
 	// key is empty, the namenode doesn't want us to encrypt the block token.
+	var requiredQop string
 	if d.Key != nil && len(d.Key.Nonce) > 0 {
+		// The Java client requests only privacy with an encryption key.
+		requiredQop = sasl.QopPrivacy
+
 		// Amusingly, this is unsigned in the proto struct but is expected
 		// to be signed here.
 		keyId := int32(d.Key.GetKeyId())
@@ -113,10 +117,11 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 	}
 
 	dgst := digestMD5Handshake{
-		authID:   ourToken.Identifier,
-		passwd:   base64.StdEncoding.EncodeToString(ourToken.Password),
-		hostname: auth.GetServerId(),
-		service:  auth.GetProtocol(),
+		authID:      ourToken.Identifier,
+		passwd:      base64.StdEncoding.EncodeToString(ourToken.Password),
+		hostname:    auth.GetServerId(),
+		service:     auth.GetProtocol(),
+		requiredQop: requiredQop,
 	}
 
 	// Begin the handshake with 0xDEADBEEF and an empty message.
@@ -228,9 +233,14 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 	}
 
 	// If we're going to encrypt, we use the above wrapped connection just for
-	// finishing the handshake.
-	if len(resp.GetCipherOption()) > 0 {
+	// finishing the handshake. As in the Java client, a cipher option counts
+	// only when privacy was negotiated.
+	if privacy && len(resp.GetCipherOption()) > 0 {
 		cipher := resp.GetCipherOption()[0]
+		if cipher.GetSuite() != hdfs.CipherSuiteProto_AES_CTR_NOPADDING {
+			return nil, fmt.Errorf("negotiating data protection: unsupported cipher suite: %s", cipher.GetSuite())
+		}
+
 		var outKey []byte
 
 		decoded, err := wrapped.decode(cipher.InKey)
