@@ -61,8 +61,8 @@ func TestMD5DigestRspAuth(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestDigestMD5Conn(t *testing.T) {
-	// This was captured from a test connection.
+// testDataEncryptionKey was captured from a test connection.
+func testDataEncryptionKey() *hdfs.DataEncryptionKeyProto {
 	key := &hdfs.DataEncryptionKeyProto{}
 	key.EncryptionKey = []byte{
 		0x4d, 0xed, 0xaa, 0xd4, 0xf0, 0xf8, 0xec, 0x7d,
@@ -71,12 +71,21 @@ func TestDigestMD5Conn(t *testing.T) {
 	key.Nonce = []byte{0x79, 0x0c, 0xc3, 0xa6, 0x31, 0x7f, 0x5b, 0xd7}
 	key.KeyId = proto.Uint32(388373981)
 	key.BlockPoolId = proto.String("BP-529865118-10.129.176.136-1582635112897")
+	return key
+}
 
+func testBlockToken() *hadoop.TokenProto {
 	empty := ""
 	blockKind := "HDFS_BLOCK_TOKEN"
 	token := &hadoop.TokenProto{}
 	token.Kind = &blockKind
 	token.Service = &empty
+	return token
+}
+
+func TestDigestMD5Conn(t *testing.T) {
+	key := testDataEncryptionKey()
+	token := testBlockToken()
 
 	origGenCnonce := genCnonce
 	genCnonce = func() (string, error) {

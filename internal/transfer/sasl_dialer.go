@@ -21,6 +21,10 @@ const (
 	authProtocol  = "hdfs"
 )
 
+// ErrUnknownEncryptionKey is returned by SaslDialer when the DataNode does not
+// know the data encryption key. A new key from the namenode may succeed.
+var ErrUnknownEncryptionKey = errors.New("negotiating data protection: the datanode does not know the data encryption key")
+
 // SaslDialer dials using the underlying DialFunc, then negotiates
 // authentication with the datanode. The resulting Conn implements whatever
 // data protection level is specified by the server, whether it be wire
@@ -53,7 +57,25 @@ func (d *SaslDialer) DialContext(ctx context.Context, network, addr string) (net
 
 	}
 
-	return d.wrapDatanodeConn(conn)
+	wrapped, err := d.wrapDatanodeConn(conn)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+
+	return wrapped, nil
+}
+
+// checkSaslReply returns the error a DataNode's SASL reply carries, if any.
+func checkSaslReply(reply *hdfs.DataTransferEncryptorMessageProto) error {
+	switch reply.GetStatus() {
+	case hdfs.DataTransferEncryptorMessageProto_SUCCESS:
+		return nil
+	case hdfs.DataTransferEncryptorMessageProto_ERROR_UNKNOWN_KEY:
+		return fmt.Errorf("%w: %s", ErrUnknownEncryptionKey, reply.GetMessage())
+	default:
+		return fmt.Errorf("negotiating data protection: the datanode returned %s: %s", reply.GetStatus(), reply.GetMessage())
+	}
 }
 
 // wrapDatanodeConn performs a shortened SASL negotiation with the datanode,
@@ -113,12 +135,17 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 
 	// The response includes a challenge. Compute it and send it back.
 	resp := &hdfs.DataTransferEncryptorMessageProto{}
-	err = readPrefixedMessage(conn, msg)
+	err = readPrefixedMessage(conn, resp)
 	if err != nil {
 		return nil, err
 	}
 
-	challengeResponse, err := dgst.challengeStep1(msg.Payload)
+	err = checkSaslReply(resp)
+	if err != nil {
+		return nil, err
+	}
+
+	challengeResponse, err := dgst.challengeStep1(resp.Payload)
 	if err != nil {
 		return nil, err
 	}
@@ -166,6 +193,11 @@ func (d *SaslDialer) wrapDatanodeConn(conn net.Conn) (net.Conn, error) {
 
 	// Read another response from the server.
 	err = readPrefixedMessage(conn, resp)
+	if err != nil {
+		return nil, err
+	}
+
+	err = checkSaslReply(resp)
 	if err != nil {
 		return nil, err
 	}
