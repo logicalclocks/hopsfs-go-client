@@ -121,6 +121,14 @@ type ClientOptions struct {
 	// when it is opened for reading. Zero selects rpc.DefaultMaxResponseLength (128 MB); a file of
 	// very many blocks may need more.
 	NamenodeMaxResponseLength uint32
+	// The connect timeout and the read timeout of each KMS connection, as
+	// hadoop.security.kms.client.timeout is for the Java client: connecting,
+	// and each read, fail once they wait this long; a request as a whole has
+	// no limit. Zero selects DefaultKMSTimeout; a negative value waits
+	// indefinitely, as 0 does in the Hadoop configuration. ClientOptionsFromConf
+	// sets it from hadoop.security.kms.client.timeout, and with an invalid
+	// value every KMS call fails, as in the Java client.
+	KMSTimeout time.Duration
 
 	// skipSaslForPrivilegedDatanodePorts implements a strange edge case present
 	// in the official java client. If data.transfer.protection is set but not
@@ -128,6 +136,11 @@ type ClientOptions struct {
 	// port, the client connects without doing a SASL handshake. This field is
 	// only set by ClientOptionsFromConf.
 	skipSaslForPrivilegedDatanodePorts bool
+
+	// kmsTimeoutErr is set by ClientOptionsFromConf for an invalid
+	// hadoop.security.kms.client.timeout, and fails every KMS call, as in the
+	// Java client.
+	kmsTimeoutErr error
 }
 
 // ClientOptionsFromConf attempts to load any relevant configuration options
@@ -203,6 +216,10 @@ func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 	} else {
 		// See the comment for this property above.
 		options.skipSaslForPrivilegedDatanodePorts = true
+	}
+
+	if value, ok := conf["hadoop.security.kms.client.timeout"]; ok {
+		options.KMSTimeout, options.kmsTimeoutErr = kmsTimeoutFromConf(value)
 	}
 
 	return options
@@ -305,8 +322,7 @@ func newClientInt(options ClientOptions, nnAddresses []string, leaderAddress str
 		return nil, errors.New("cant create cookie jar")
 	}
 
-	// Not extending ClientOptions to preserve compatibility, so timeouts not configured.
-	httpClient := &http.Client{Jar: jar}
+	httpClient := newKMSHTTPClient(jar, kmsTimeout(options.KMSTimeout))
 
 	c := &Client{namenode: namenodeConn, leaderNamenode: leaderConn, options: options, http: httpClient}
 
@@ -528,5 +544,8 @@ func (c *Client) executeWithLeaderFallback(method string, req proto.Message, res
 
 // Close terminates all underlying socket connections to remote server.
 func (c *Client) Close() error {
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
 	return errors.Join(c.namenode.Close(), c.leaderNamenode.Close())
 }
