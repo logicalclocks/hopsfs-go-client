@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"math"
@@ -13,6 +14,10 @@ import (
 )
 
 var errInvalidChecksum = errors.New("invalid checksum")
+
+// maxPacketLength bounds a packet's payload and header lengths together, as
+// the Java client's PacketReceiver does.
+const maxPacketLength = 16 << 20
 
 // blockReadStream implements io.Reader for reading a packet stream for a single
 // block from a single datanode.
@@ -41,6 +46,14 @@ func newBlockReadStream(reader io.Reader, chunkSize int, checksumTab *crc32.Tabl
 }
 
 func (s *blockReadStream) Read(b []byte) (int, error) {
+	// For small reads, we need to buffer a single chunk. If we did that
+	// previously, read the rest of the buffer, so we're aligned back on a
+	// chunk boundary.
+	if s.chunk.Len() > 0 {
+		n, _ := s.chunk.Read(b)
+		return n, nil
+	}
+
 	if s.chunkIndex == s.numChunks {
 		if s.lastPacket {
 			return 0, io.EOF
@@ -50,17 +63,16 @@ func (s *blockReadStream) Read(b []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
+
+		// Only the last packet can be empty (startPacket checks it).
+		if s.numChunks == 0 {
+			return 0, io.EOF
+		}
 	}
 
 	remainingInPacket := (s.packetLength - (s.chunkIndex * s.chunkSize))
 
-	// For small reads, we need to buffer a single chunk. If we did that
-	// previously, read the rest of the buffer, so we're aligned back on a
-	// chunk boundary.
-	if s.chunk.Len() > 0 {
-		n, _ := s.chunk.Read(b)
-		return n, nil
-	} else if len(b) < s.chunkSize {
+	if len(b) < s.chunkSize {
 		chunkSize := s.chunkSize
 		if chunkSize > remainingInPacket {
 			chunkSize = remainingInPacket
@@ -94,9 +106,12 @@ func (s *blockReadStream) Read(b []byte) (int, error) {
 		amountToRead = chunksToRead * s.chunkSize
 	}
 
+	// Like the Java client, which verifies a packet before returning any of
+	// it, a read that fails returns no bytes, so none unverified reach the
+	// caller.
 	n, err := io.ReadFull(s.reader, b[:amountToRead])
 	if err != nil {
-		return n, err
+		return 0, err
 	}
 
 	// Validate the bytes we just read into b against the packet checksums.
@@ -109,7 +124,7 @@ func (s *blockReadStream) Read(b []byte) (int, error) {
 
 		err := s.validateChecksum(b[chunkOff:chunkEnd])
 		if err != nil {
-			return n, err
+			return 0, err
 		}
 
 		s.chunkIndex++
@@ -142,15 +157,32 @@ func (s *blockReadStream) validateChecksum(b []byte) error {
 }
 
 func (s *blockReadStream) startPacket() error {
-	header, err := s.readPacketHeader()
+	header, payloadLength, err := s.readPacketHeader()
 	if err != nil {
 		return err
 	}
 
 	dataLength := int(header.GetDataLen())
+	if dataLength < 0 || dataLength > payloadLength-4 {
+		return fmt.Errorf("%w: packet data length %d in a payload of %d bytes",
+			errInvalidResponse, dataLength, payloadLength)
+	}
+
+	// As in the Java client's PacketHeader.sanityCheck, only the last packet
+	// can be empty.
+	if dataLength == 0 && !header.GetLastPacketInBlock() {
+		return fmt.Errorf("%w: empty packet before the last one", errInvalidResponse)
+	}
+
 	numChunks := int(math.Ceil(float64(dataLength) / float64(s.chunkSize)))
 
+	// The payload length counts its own 4 bytes, the checksums and the data.
 	checksumsLength := numChunks * s.checksumSize
+	if payloadLength-4-dataLength != checksumsLength {
+		return fmt.Errorf("%w: packet payload of %d bytes with %d data bytes, expected %d checksum bytes",
+			errInvalidResponse, payloadLength, dataLength, checksumsLength)
+	}
+
 	s.checksums.Reset()
 	s.checksums.Grow(checksumsLength)
 	_, err = io.CopyN(&s.checksums, s.reader, int64(checksumsLength))
@@ -166,23 +198,32 @@ func (s *blockReadStream) startPacket() error {
 	return nil
 }
 
-func (s *blockReadStream) readPacketHeader() (*hdfs.PacketHeaderProto, error) {
+// readPacketHeader returns the next packet's header and its payload length.
+func (s *blockReadStream) readPacketHeader() (*hdfs.PacketHeaderProto, int, error) {
 	lengthBytes := make([]byte, 6)
 	_, err := io.ReadFull(s.reader, lengthBytes)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	// We don't actually care about the total length.
-	packetHeaderLength := binary.BigEndian.Uint16(lengthBytes[4:])
+	payloadLength := int(int32(binary.BigEndian.Uint32(lengthBytes)))
+	packetHeaderLength := int(binary.BigEndian.Uint16(lengthBytes[4:]))
+	if payloadLength < 4 || payloadLength > maxPacketLength-packetHeaderLength {
+		return nil, 0, fmt.Errorf("%w: packet payload of %d bytes and header of %d bytes",
+			errInvalidResponse, payloadLength, packetHeaderLength)
+	}
+
 	packetHeaderBytes := make([]byte, packetHeaderLength)
 	_, err = io.ReadFull(s.reader, packetHeaderBytes)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	packetHeader := &hdfs.PacketHeaderProto{}
 	err = proto.Unmarshal(packetHeaderBytes, packetHeader)
+	if err != nil {
+		return nil, 0, err
+	}
 
-	return packetHeader, nil
+	return packetHeader, payloadLength, nil
 }

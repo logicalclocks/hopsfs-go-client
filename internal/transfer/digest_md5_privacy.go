@@ -8,15 +8,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash"
-	"io"
 	"net"
-	"syscall"
 	"time"
 )
 
 type digestMD5PrivacyConn struct {
-	conn         net.Conn
-	readDeadline time.Time
+	conn net.Conn
 
 	sendSeqNum int
 	readSeqNum int
@@ -28,6 +25,7 @@ type digestMD5PrivacyConn struct {
 	encryptor *rc4.Cipher
 
 	readBuf  bytes.Buffer
+	readErr  error
 	writeBuf bytes.Buffer
 }
 
@@ -59,12 +57,10 @@ func (d *digestMD5PrivacyConn) RemoteAddr() net.Addr {
 }
 
 func (d *digestMD5PrivacyConn) SetDeadline(t time.Time) error {
-	d.readDeadline = t
 	return d.conn.SetDeadline(t)
 }
 
 func (d *digestMD5PrivacyConn) SetReadDeadline(t time.Time) error {
-	d.readDeadline = t
 	return d.conn.SetReadDeadline(t)
 }
 
@@ -72,41 +68,26 @@ func (d *digestMD5PrivacyConn) SetWriteDeadline(t time.Time) error {
 	return d.conn.SetWriteDeadline(t)
 }
 
+// Read returns plaintext left over from the last record, or reads and decrypts
+// the next one. After a failed read every later Read returns the same error.
 func (d *digestMD5PrivacyConn) Read(b []byte) (int, error) {
-	if !d.readDeadline.IsZero() && d.readDeadline.Before(time.Now()) {
-		return 0, syscall.ETIMEDOUT
+	if len(b) == 0 {
+		return 0, nil
 	}
 
-	n, err := d.readBuf.Read(b)
-	if len(b) == n || (err != nil && err != io.EOF) {
-		return n, err
+	for d.readBuf.Len() == 0 {
+		if d.readErr != nil {
+			return 0, d.readErr
+		}
+		d.readErr = readRecord(d.conn, &d.readBuf, d.decode)
 	}
 
-	var sz int32
-	err = binary.Read(d.conn, binary.BigEndian, &sz)
-	if err != nil {
-		return 0, err
-	}
-
-	d.readBuf.Reset()
-	d.readBuf.Grow(int(sz))
-	_, err = io.CopyN(&d.readBuf, d.conn, int64(sz))
-	if err != nil {
-		return n, err
-	}
-
-	decoded, err := d.decode(d.readBuf.Bytes())
-	if err != nil {
-		return n, err
-	}
-
-	d.readBuf.Truncate(len(decoded))
-	return d.readBuf.Read(b[n:])
+	return d.readBuf.Read(b)
 }
 
 func (d *digestMD5PrivacyConn) decode(input []byte) (out []byte, err error) {
 	inputLen := len(input)
-	if inputLen < saslIntegrityPrefixLength {
+	if inputLen < macTrailerLen {
 		return nil, errors.New("invalid response from datanode: bad response length")
 	}
 
@@ -155,6 +136,10 @@ func (d *digestMD5PrivacyConn) Write(b []byte) (int, error) {
 	binary.Write(&d.writeBuf, binary.BigEndian, int32(d.sendSeqNum))
 
 	d.sendSeqNum++
-	n, err := d.writeBuf.WriteTo(d.conn)
-	return int(n), err
+	_, err := d.writeBuf.WriteTo(d.conn)
+	if err != nil {
+		return 0, err
+	}
+
+	return inputLen, nil
 }

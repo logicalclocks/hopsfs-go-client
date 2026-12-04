@@ -141,6 +141,60 @@ func checksumReply(checksumType hdfs.ChecksumTypeProto, data []byte) datanodeRep
 	}
 }
 
+// chunkSizeReply serves data in one packet, without checksums, announcing
+// chunkSize bytes per checksum chunk.
+func chunkSizeReply(chunkSize uint32, data []byte) datanodeReply {
+	return func(conn net.Conn, _ *hdfs.OpReadBlockProto) {
+		writeResponse(conn, &hdfs.BlockOpResponseProto{
+			Status: hdfs.Status_SUCCESS.Enum(),
+			ReadOpChecksumInfo: &hdfs.ReadOpChecksumInfoProto{
+				Checksum: &hdfs.ChecksumProto{
+					Type:             hdfs.ChecksumTypeProto_CHECKSUM_NULL.Enum(),
+					BytesPerChecksum: proto.Uint32(chunkSize),
+				},
+				ChunkOffset: proto.Uint64(0),
+			},
+		})
+		writePacket(conn, 0, data, true)
+	}
+}
+
+// chunkOffsetReply serves data from chunkOffset, which it announces as the
+// first chunk's offset, in one packet without checksums, then the empty last
+// packet a DataNode ends a read with.
+func chunkOffsetReply(chunkOffset uint64, data []byte) datanodeReply {
+	return func(conn net.Conn, _ *hdfs.OpReadBlockProto) {
+		writeSuccess(conn, hdfs.ChecksumTypeProto_CHECKSUM_NULL, chunkOffset)
+		if chunkOffset < uint64(len(data)) {
+			writePacket(conn, chunkOffset, data[chunkOffset:], false)
+		}
+		writePacket(conn, uint64(len(data)), nil, true)
+	}
+}
+
+// crcReply serves data from the requested offset, which must start a chunk,
+// in one CRC32C packet in which chunk bad (-1 for none) has a flipped byte
+// after its checksum was taken, then the empty last packet.
+func crcReply(data []byte, bad int) datanodeReply {
+	return func(conn net.Conn, req *hdfs.OpReadBlockProto) {
+		off := req.GetOffset()
+		writeSuccess(conn, hdfs.ChecksumTypeProto_CHECKSUM_CRC32C, off)
+		body := packetBody(data[off:])
+		if bad >= 0 {
+			checksumsLength := len(body) - (len(data) - int(off))
+			body[checksumsLength+bad*testChunkSize] ^= 0xff
+		}
+		packet := rawPacket(int32(4+len(body)), packetHeaderBytes(int32(len(data)-int(off)), false), body)
+		conn.Write(append(packet, rawPacket(4, packetHeaderBytes(0, true), nil)...))
+	}
+}
+
+// emptyReply ends the read with the empty last packet, without any data.
+func emptyReply(conn net.Conn, req *hdfs.OpReadBlockProto) {
+	writeSuccess(conn, hdfs.ChecksumTypeProto_CHECKSUM_NULL, req.GetOffset())
+	writePacket(conn, req.GetOffset(), nil, true)
+}
+
 // partialReply serves n bytes from the requested offset, then hangs up in
 // the header of the next packet.
 func partialReply(data []byte, n uint64) datanodeReply {
@@ -210,11 +264,13 @@ func readBlock(bucket string, numBytes uint64, ports ...uint32) *hdfs.LocatedBlo
 func TestReadHandshakeFailureClosesConnection(t *testing.T) {
 	data := []byte("data")
 	cases := map[string]*fakeDatanode{
-		"request write fails": {replies: []datanodeReply{dataReply(data)}, failWrite: true},
-		"error status":        {replies: []datanodeReply{statusReply(hdfs.Status_ERROR, "failed")}},
-		"truncated response":  {replies: []datanodeReply{truncatedReply}},
-		"unknown checksum":    {replies: []datanodeReply{checksumReply(hdfs.ChecksumTypeProto(7), data)}},
-		"set deadline fails":  {replies: []datanodeReply{dataReply(data)}, failSetDeadline: true},
+		"request write fails":                      {replies: []datanodeReply{dataReply(data)}, failWrite: true},
+		"error status":                             {replies: []datanodeReply{statusReply(hdfs.Status_ERROR, "failed")}},
+		"truncated response":                       {replies: []datanodeReply{truncatedReply}},
+		"unknown checksum":                         {replies: []datanodeReply{checksumReply(hdfs.ChecksumTypeProto(7), data)}},
+		"set deadline fails":                       {replies: []datanodeReply{dataReply(data)}, failSetDeadline: true},
+		"zero checksum chunk size":                 {replies: []datanodeReply{chunkSizeReply(0, data)}},
+		"checksum chunk size over the int32 limit": {replies: []datanodeReply{chunkSizeReply(1<<31, data)}},
 	}
 
 	for name, dn := range cases {
@@ -226,6 +282,101 @@ func TestReadHandshakeFailureClosesConnection(t *testing.T) {
 			assert.True(t, dn.conns[0].closed.Load())
 			assert.Nil(t, br.conn)
 			assert.Nil(t, br.stream)
+		})
+	}
+}
+
+// The read starts at the chunk holding the requested offset; any other first
+// chunk offset is an invalid response. The fake DataNode uses 512-byte chunks.
+func TestReadFirstChunkOffset(t *testing.T) {
+	data := make([]byte, 1024)
+	for i := range data {
+		data[i] = byte(i)
+	}
+
+	cases := []struct {
+		name        string
+		offset      int64
+		chunkOffset uint64
+		valid       bool
+	}{
+		{"chunk starting at the offset", 512, 512, true},
+		{"chunk holding the offset", 600, 512, true},
+		{"chunk before the one holding the offset", 600, 0, false},
+		{"chunk after the offset", 0, 512, false},
+		{"chunk offset over the int64 limit", 0, 1<<63 + 1, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dn := &fakeDatanode{replies: []datanodeReply{chunkOffsetReply(tc.chunkOffset, data)}}
+			br := &BlockReader{ClientName: "cl", Block: readBlock("", uint64(len(data)), 50010), Offset: tc.offset, DialFunc: dn.dial}
+			defer br.Close()
+			buf := make([]byte, len(data)-int(tc.offset))
+			_, err := io.ReadFull(br, buf)
+			if tc.valid {
+				require.NoError(t, err)
+				assert.Equal(t, data[tc.offset:], buf)
+				return
+			}
+
+			assert.ErrorIs(t, err, errInvalidResponse)
+			require.Len(t, dn.conns, 1)
+			assert.True(t, dn.conns[0].closed.Load())
+		})
+	}
+}
+
+// A chunk that fails its checksum is not returned; the read gets it from the
+// next DataNode.
+func TestReadChecksumFailureFailsOver(t *testing.T) {
+	data := make([]byte, 1024)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	dn := &fakeDatanode{replies: []datanodeReply{crcReply(data, 1), crcReply(data, -1)}}
+	br := &BlockReader{ClientName: "cl", Block: readBlock("", uint64(len(data)), 50010, 50011), DialFunc: dn.dial}
+	defer br.Close()
+
+	buf := make([]byte, len(data))
+	_, err := io.ReadFull(br, buf)
+	require.NoError(t, err)
+	assert.Equal(t, data, buf)
+	require.Len(t, dn.conns, 2)
+	assert.True(t, dn.conns[0].closed.Load(), "the failed connection must be closed")
+}
+
+// A skip past what the DataNode sends fails and closes the connection.
+func TestSkipFailureClosesConnection(t *testing.T) {
+	data := make([]byte, 1024)
+	dn := &fakeDatanode{replies: []datanodeReply{partialReply(data, 100)}}
+	br := &BlockReader{ClientName: "cl", Block: readBlock("", uint64(len(data)), 50010), DialFunc: dn.dial}
+	defer br.Close()
+
+	_, err := br.Read(make([]byte, 10))
+	require.NoError(t, err)
+	assert.Error(t, br.Skip(10, 500))
+	require.Len(t, dn.conns, 1)
+	assert.True(t, dn.conns[0].closed.Load(), "the failed connection must be closed")
+}
+
+// A DataNode whose read ends before the block does fails the read, which
+// moves on to the next DataNode, for reads shorter and longer than a chunk.
+func TestReadEndsBeforeBlockEnd(t *testing.T) {
+	sizes := map[string]int{"short read": 16, "long read": 4096}
+	for name, size := range sizes {
+		t.Run(name, func(t *testing.T) {
+			dn := &fakeDatanode{replies: []datanodeReply{emptyReply}}
+			br := &BlockReader{ClientName: "cl", Block: readBlock("", 1024, 50010, 50011), DialFunc: dn.dial}
+			defer br.Close()
+
+			n, err := br.Read(make([]byte, size))
+			assert.Equal(t, 0, n)
+			assert.ErrorIs(t, err, errInvalidResponse)
+			require.Len(t, dn.conns, 2)
+			for _, conn := range dn.conns {
+				assert.True(t, conn.closed.Load(), "a failed connection must be closed")
+			}
 		})
 	}
 }

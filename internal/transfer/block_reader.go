@@ -132,9 +132,14 @@ func (br *BlockReader) Read(b []byte) (int, error) {
 		// a partial read (n < len(b)).
 		n, err := br.stream.Read(b)
 		br.Offset += int64(n)
+		// The DataNode was asked for the rest of the block, so like the Java
+		// client's DFSInputStream, an end of stream before it is a failed read.
+		if err == io.EOF && uint64(br.Offset) < br.Block.GetB().GetNumBytes() {
+			err = fmt.Errorf("%w: end of stream at offset %d of a %d-byte block",
+				errInvalidResponse, br.Offset, br.Block.GetB().GetNumBytes())
+		}
 		if err != nil && err != io.EOF {
-			br.stream = nil
-			br.datanodes.recordFailure(err)
+			br.dropConn(err)
 			if n > 0 {
 				return n, nil
 			}
@@ -208,12 +213,21 @@ func (br *BlockReader) Skip(fileOldOffset int64, fileNewOffset int64) error {
 				err = fmt.Errorf("failed to skip correct number of bytes. Expected to skip: %d, skipped: %d", amountToSkip, w)
 			}
 
-			br.stream = nil
-			br.datanodes.recordFailure(err)
+			br.dropConn(err)
 			return err
 		}
 	}
 	return nil
+}
+
+// dropConn closes the connection to a DataNode that failed and records the
+// failure, as the Java client closes its block reader before reading from
+// another DataNode; the next connectNext replaces the connection.
+func (br *BlockReader) dropConn(err error) {
+	br.conn.Close()
+	br.conn = nil
+	br.stream = nil
+	br.datanodes.recordFailure(err)
 }
 
 // Close implements io.Closer.
@@ -350,7 +364,21 @@ func (br *BlockReader) connectNext() error {
 	}
 
 	chunkOffset := int64(readInfo.GetChunkOffset())
-	chunkSize := int(checksumInfo.GetBytesPerChecksum())
+	// Signed, as the Java client's DataChecksum reads it.
+	chunkSize := int(int32(checksumInfo.GetBytesPerChecksum()))
+	if chunkSize <= 0 {
+		conn.Close()
+		return fmt.Errorf("invalid checksum chunk size: %d", chunkSize)
+	}
+
+	// The first chunk must hold the requested offset, as the Java client's
+	// RemoteBlockReader2 requires.
+	if chunkOffset < 0 || chunkOffset > br.Offset || chunkOffset <= br.Offset-int64(chunkSize) {
+		conn.Close()
+		return fmt.Errorf("%w: first chunk offset %d for offset %d with %d-byte chunks",
+			errInvalidResponse, chunkOffset, br.Offset, chunkSize)
+	}
+
 	stream := newBlockReadStream(conn, chunkSize, checksumTab, checksumSize)
 
 	// The read will start aligned to a chunk boundary, so we need to skip

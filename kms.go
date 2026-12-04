@@ -2,10 +2,15 @@ package hdfs
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
+	"crypto/tls"
 	"io"
 	"log"
+	"math"
 	"math/rand"
+	"net"
+	"strconv"
 
 	"encoding/base64"
 	"encoding/json"
@@ -13,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 
@@ -23,7 +29,114 @@ import (
 const (
 	kmsSchemeHTTP  = "kms://http@"
 	kmsSchemeHTTPS = "kms://https@"
+
+	// DefaultKMSTimeout is the Java client's default for
+	// hadoop.security.kms.client.timeout.
+	DefaultKMSTimeout = 60 * time.Second
+
+	// maxKMSResponseLength bounds a KMS response, which holds one key or one
+	// error message.
+	maxKMSResponseLength = 1 << 20
 )
+
+// kmsTimeout returns the KMS connect and read timeout for
+// ClientOptions.KMSTimeout, where zero means none.
+func kmsTimeout(configured time.Duration) time.Duration {
+	if configured == 0 {
+		return DefaultKMSTimeout
+	}
+	if configured < 0 {
+		return 0
+	}
+	return configured
+}
+
+// kmsTimeoutFromConf reads hadoop.security.kms.client.timeout as the Java
+// client's Configuration.getInt does: seconds, decimal or 0x hex, trimmed of
+// spaces and control characters. The Java client fails every KMS call when
+// the value is not an int, or when in milliseconds it is negative or overflows
+// an int; so does this client. Zero waits indefinitely.
+func kmsTimeoutFromConf(value string) (time.Duration, error) {
+	digits := strings.TrimFunc(value, func(r rune) bool { return r <= ' ' })
+	sign, base := "", 10
+	if strings.HasPrefix(digits, "-") {
+		sign, digits = "-", digits[1:]
+	}
+	if strings.HasPrefix(digits, "0x") || strings.HasPrefix(digits, "0X") {
+		digits, base = digits[2:], 16
+	}
+	seconds, err := strconv.ParseInt(sign+digits, base, 32)
+	if err != nil || seconds < 0 || seconds > math.MaxInt32/1000 {
+		return 0, fmt.Errorf("invalid hadoop.security.kms.client.timeout: %q", value)
+	}
+	if seconds == 0 {
+		return -1, nil
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+// newKMSHTTPClient returns the HTTP client for KMS calls, with the timeouts of
+// the Java client's KMSClientProvider: connecting, and each read on a
+// connection, fail once they wait longer than timeout, and a request as a
+// whole has no limit. A zero timeout waits indefinitely.
+func newKMSHTTPClient(jar http.CookieJar, timeout time.Duration) *http.Client {
+	// http.DefaultTransport's settings, such as a proxy or TLS roots an
+	// application set on it.
+	var transport *http.Transport
+	if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = defaultTransport.Clone()
+	} else {
+		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil || timeout == 0 {
+			return conn, err
+		}
+		return &readTimeoutConn{Conn: conn, timeout: timeout}, nil
+	}
+	// HTTPS connections take the dialer above too, not TLS dial hooks set on
+	// http.DefaultTransport, so that its timeouts apply, and the TLS
+	// handshake's reads have the read timeout, as in Java.
+	transport.DialTLSContext = nil
+	transport.DialTLS = nil
+	transport.TLSHandshakeTimeout = 0
+
+	// Connections stay on HTTP/1.1, which the Java client's HttpURLConnection
+	// speaks: no h2 in the TLS handshake and no HTTP/2 round tripper.
+	transport.ForceAttemptHTTP2 = false
+	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if transport.TLSClientConfig != nil {
+		transport.TLSClientConfig.NextProtos = nil
+	}
+	return &http.Client{Jar: jar, Transport: transport}
+}
+
+// readTimeoutConn fails a read that waits longer than timeout for data, as a
+// socket read timeout does.
+type readTimeoutConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *readTimeoutConn) Read(b []byte) (int, error) {
+	if err := c.Conn.SetReadDeadline(time.Now().Add(c.timeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(b)
+}
+
+// Write restarts the read timeout as well: the transport keeps a read pending
+// on an idle connection, and the reply to a request reusing it gets the whole
+// timeout.
+func (c *readTimeoutConn) Write(b []byte) (int, error) {
+	if err := c.Conn.SetReadDeadline(time.Now().Add(c.timeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(b)
+}
 
 func (c *Client) kmsAuth(url string) error {
 	if c.options.KerberosClient == nil {
@@ -143,9 +256,12 @@ func (c *Client) kmsRequest(url string, requestBody []byte) ([]byte, int, error)
 	}()
 
 	var responseBody []byte
-	responseBody, err = io.ReadAll(resp.Body)
+	responseBody, err = io.ReadAll(io.LimitReader(resp.Body, maxKMSResponseLength+1))
 	if err != nil {
 		return nil, 0, err
+	}
+	if len(responseBody) > maxKMSResponseLength {
+		return nil, 0, fmt.Errorf("KMS response exceeds %d bytes", maxKMSResponseLength)
 	}
 
 	return responseBody, resp.StatusCode, nil
@@ -207,6 +323,9 @@ func (c *Client) kmsDecrypt(url string, requestBody []byte) ([]byte, error) {
 }
 
 func (c *Client) kmsGetKey(einfo *hdfs.FileEncryptionInfoProto) (*transparentEncryptionInfo, error) {
+	if c.options.kmsTimeoutErr != nil {
+		return nil, c.options.kmsTimeoutErr
+	}
 	if einfo.GetCryptoProtocolVersion() != hdfs.CryptoProtocolVersionProto_ENCRYPTION_ZONES {
 		return nil, fmt.Errorf("not supported CryptoProtocolVersion %v", einfo.CryptoProtocolVersion)
 	}
