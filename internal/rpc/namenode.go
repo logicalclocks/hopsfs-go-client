@@ -687,21 +687,27 @@ func newConnectionContext(user, kerberosRealm string) *hadoop.IpcConnectionConte
 	}
 }
 
-var serverReportedEpoch int64 = 0
-var epochReportTime time.Time = time.Now()
+// reportedEpoch is the namenode's epoch in milliseconds as it was at a local
+// time.
+type reportedEpoch struct {
+	epochMS    int64
+	reportTime time.Time
+}
+
+// serverEpoch is replaced whole by every new client while the requests of
+// the clients already open read it, so a request never sees half of one
+// report and half of another. nil until the first report.
+var serverEpoch atomic.Pointer[reportedEpoch]
 
 func SetEpoch(reportTime time.Time, epoch int64) {
-	serverReportedEpoch = epoch
-	epochReportTime = reportTime
+	serverEpoch.Store(&reportedEpoch{epochMS: epoch, reportTime: reportTime})
 }
 
 func getRpcEpochSec() int64 {
-	if serverReportedEpoch == 0 {
+	reported := serverEpoch.Load()
+	if reported == nil || reported.epochMS == 0 {
 		return 0
-	} else {
-		timePassed := time.Since(epochReportTime).Milliseconds()
-		currentTime := serverReportedEpoch + timePassed
-		epoch := currentTime / 1000
-		return epoch
 	}
+	timePassed := time.Since(reported.reportTime).Milliseconds()
+	return (reported.epochMS + timePassed) / 1000
 }

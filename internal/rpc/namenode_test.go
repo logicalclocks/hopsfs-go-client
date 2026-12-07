@@ -114,12 +114,12 @@ func execute(c *NamenodeConnection) error {
 
 func TestExecuteRetriesASubtreeLockUntilItSucceeds(t *testing.T) {
 	shortRetries(t, 1, 10)
-	epoch, reportTime := serverReportedEpoch, epochReportTime
-	t.Cleanup(func() { SetEpoch(reportTime, epoch) })
+	reported := serverEpoch.Load()
+	t.Cleanup(func() { serverEpoch.Store(reported) })
 	SetEpoch(time.Now(), 1_700_000_000_000)
 	transport := &answeringTransport{answers: append(repeat(subtreeLocked(), 3), nil)}
 	// Real retries are seconds apart, so the namenode's epoch moves on between them.
-	transport.onAnswer = func() { SetEpoch(time.Now(), serverReportedEpoch+5000) }
+	transport.onAnswer = func() { SetEpoch(time.Now(), serverEpoch.Load().epochMS+5000) }
 	c := connectedWith(t, transport)
 
 	require.NoError(t, execute(c))
@@ -129,6 +129,24 @@ func TestExecuteRetriesASubtreeLockUntilItSucceeds(t *testing.T) {
 		"every retry carries the request's epoch")
 	assert.NotNil(t, c.conn, "the connection stays open across the retries")
 	assert.Nil(t, c.host.lastError, "a retriable answer is not a host failure")
+}
+
+// Every new client sets the epoch, while the requests of the clients already
+// open in the process read it.
+func TestEpochIsSetWhileRequestsReadIt(t *testing.T) {
+	t.Cleanup(func() { SetEpoch(time.Now(), 0) })
+	SetEpoch(time.Now(), 1_700_000_000_000)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			SetEpoch(time.Now(), 1_700_000_000_000)
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		assert.InDelta(t, 1_700_000_000, getRpcEpochSec(), 1)
+	}
+	<-done
 }
 
 func TestExecuteGivesUpOnASubtreeLockAfterItsRetries(t *testing.T) {
