@@ -85,3 +85,48 @@ func TestReadPrefixedMessageFillsPrefixRead(t *testing.T) {
 	require.NoError(t, readPrefixedMessage(bytes.NewReader(data), msg))
 	assert.Equal(t, hdfs.DataTransferEncryptorMessageProto_ERROR, msg.GetStatus())
 }
+
+func TestGetDatanodeAddress(t *testing.T) {
+	published := &hdfs.DatanodeIDProto{
+		IpAddr:           proto.String("10.0.0.5"),
+		HostName:         proto.String("dn-0"),
+		DatanodeUuid:     proto.String("uuid"),
+		XferPort:         proto.Uint32(50010),
+		ExternalHostName: proto.String("lb.example.com"),
+		ExternalXferPort: proto.Uint32(31010),
+	}
+	internalOnly := proto.Clone(published).(*hdfs.DatanodeIDProto)
+	internalOnly.ExternalHostName = nil
+	internalOnly.ExternalXferPort = nil
+
+	for _, c := range []struct {
+		name                       string
+		datanode                   *hdfs.DatanodeIDProto
+		useHostname, remoteAccess  bool
+		hostOverride, portOverride string
+		want                       string
+		wantErr                    bool
+	}{
+		{name: "ip", datanode: published, want: "10.0.0.5:50010"},
+		{name: "hostname", datanode: published, useHostname: true, want: "dn-0:50010"},
+		{name: "override", datanode: published, hostOverride: "dn-lb", portOverride: "1234", want: "dn-lb:1234"},
+		{name: "bad override port", datanode: published, portOverride: "x", wantErr: true},
+		{name: "remote access", datanode: published, remoteAccess: true, want: "lb.example.com:31010"},
+		// The override addresses one load balancer for all DataNodes; remote access reaches each DataNode.
+		{name: "remote access ignores the override", datanode: published, remoteAccess: true,
+			hostOverride: "dn-lb", portOverride: "1234", want: "lb.example.com:31010"},
+		{name: "remote access without a published address", datanode: internalOnly, remoteAccess: true, wantErr: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(HOPSFS_CLOUD_DATANODE_HOSTNAME_OVERRIDE_ENV, c.hostOverride)
+			t.Setenv(HOPSFS_CLOUD_DATANODE_PORT_OVERRIDE_ENV, c.portOverride)
+			got, err := getDatanodeAddress(c.datanode, c.useHostname, c.remoteAccess)
+			if c.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, c.want, got)
+		})
+	}
+}

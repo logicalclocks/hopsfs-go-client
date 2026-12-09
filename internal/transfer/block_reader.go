@@ -29,6 +29,9 @@ type BlockReader struct {
 	// UseDatanodeHostname specifies whether the datanodes should be connected to
 	// via their hostnames (if true) or IP addresses (if false).
 	UseDatanodeHostname bool
+	// RemoteAccess specifies whether the datanodes should be connected to via the
+	// external addresses they publish (if true) or their in-cluster addresses.
+	RemoteAccess bool
 	// DialFunc is used to connect to the datanodes. If nil, then
 	// (&net.Dialer{}).DialContext is used.
 	DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -90,7 +93,11 @@ func (br *BlockReader) Read(b []byte) (int, error) {
 	}
 
 	if br.datanodes == nil {
-		br.datanodes = newDatanodeFailover(br.datanodeAddresses())
+		datanodes, err := br.datanodeAddresses()
+		if err != nil {
+			return 0, err
+		}
+		br.datanodes = newDatanodeFailover(datanodes)
 	}
 
 	if len(br.Block.Data) > 0 {
@@ -240,13 +247,17 @@ func (br *BlockReader) Close() error {
 	return nil
 }
 
-func (br *BlockReader) datanodeAddresses() []string {
+func (br *BlockReader) datanodeAddresses() ([]string, error) {
 	locs := br.Block.GetLocs()
 	datanodes := make([]string, len(locs))
 	for i, loc := range locs {
-		datanodes[i] = getDatanodeAddress(loc.GetId(), br.UseDatanodeHostname)
+		addr, err := getDatanodeAddress(loc.GetId(), br.UseDatanodeHostname, br.RemoteAccess)
+		if err != nil {
+			return nil, err
+		}
+		datanodes[i] = addr
 	}
-	return datanodes
+	return datanodes, nil
 }
 
 // retryCloudRead waits, then gives Read the block's locations again, when
@@ -262,7 +273,9 @@ func (br *BlockReader) datanodeAddresses() []string {
 // start at or after the read deadline, whose read would time out at once.
 // Read then returns the last error.
 func (br *BlockReader) retryCloudRead() bool {
-	if getEnv(HOPSFS_CLOUD_DATANODE_HOSTNAME_OVERRIDE_ENV) == "" ||
+	// With remote access every location is the DataNode itself, so the writer
+	// is reached directly and the override is not in effect.
+	if br.RemoteAccess || getEnv(HOPSFS_CLOUD_DATANODE_HOSTNAME_OVERRIDE_ENV) == "" ||
 		br.Block.GetB().GetCloudBucket() == "" ||
 		!isCloudBlockNotVisible(br.datanodes.lastError()) {
 		return false
@@ -293,7 +306,11 @@ func (br *BlockReader) retryCloudRead() bool {
 
 	// Keep the last error, which Read returns if the deadline stops this round
 	// before its first attempt.
-	datanodes := newDatanodeFailover(br.datanodeAddresses())
+	addrs, err := br.datanodeAddresses()
+	if err != nil {
+		return false
+	}
+	datanodes := newDatanodeFailover(addrs)
 	datanodes.err = br.datanodes.lastError()
 	br.datanodes = datanodes
 	return true
