@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
 	"google.golang.org/protobuf/proto"
@@ -19,6 +20,10 @@ const (
 )
 
 var errInvalidResponse = errors.New("invalid response from datanode")
+
+// maxPrefixedMessageLength bounds the varint-prefixed messages read from a
+// DataNode: SASL handshake replies, op responses and pipeline acks.
+const maxPrefixedMessageLength = 1 << 20
 
 func makePrefixedMessage(msg proto.Message) ([]byte, error) {
 	msgBytes, err := proto.Marshal(msg)
@@ -41,6 +46,9 @@ func readPrefixedMessage(r io.Reader, msg proto.Message) error {
 	}
 
 	respLength, varintLength := binary.Uvarint(varintBytes)
+	if respLength > maxPrefixedMessageLength {
+		return fmt.Errorf("%w: message of %d bytes exceeds the %d byte limit", errInvalidResponse, respLength, maxPrefixedMessageLength)
+	}
 
 	// The latter case happens if the datanode sent us an empty message, and
 	// it we read too many bytes from the conn (i.e., we read bytes from the
@@ -99,6 +107,13 @@ func readBlockOpResponse(r io.Reader) (*hdfs.BlockOpResponseProto, error) {
 	return resp, err
 }
 
+const HOPSFS_CLOUD_DATANODE_HOSTNAME_OVERRIDE_ENV = "HOPSFS_CLOUD_DATANODE_HOSTNAME_OVERRIDE"
+const HOPSFS_CLOUD_DATANODE_PORT_OVERRIDE_ENV = "HOPSFS_CLOUD_DATANODE_PORT_OVERRIDE"
+
+// getDatanodeAddress returns the address to dial for a DataNode. With remote
+// access it is the external address the DataNode publishes, and the overrides
+// are ignored. Otherwise it is the in-cluster address, with the host and port
+// replaced by the override variables when they are set.
 func getDatanodeAddress(datanode *hdfs.DatanodeIDProto, useHostname, remoteAccess bool) (string, error) {
 	if remoteAccess {
 		host := datanode.GetExternalHostName()
@@ -117,6 +132,17 @@ func getDatanodeAddress(datanode *hdfs.DatanodeIDProto, useHostname, remoteAcces
 		host = datanode.GetIpAddr()
 	}
 	port := datanode.GetXferPort()
+
+	if hostOverride := getEnv(HOPSFS_CLOUD_DATANODE_HOSTNAME_OVERRIDE_ENV); hostOverride != "" {
+		host = hostOverride
+	}
+	if portOverride := getEnv(HOPSFS_CLOUD_DATANODE_PORT_OVERRIDE_ENV); portOverride != "" {
+		i, err := strconv.ParseUint(portOverride, 10, 16)
+		if err != nil {
+			return "", fmt.Errorf("bad override port %s=%s", HOPSFS_CLOUD_DATANODE_PORT_OVERRIDE_ENV, portOverride)
+		}
+		port = uint32(i)
+	}
 
 	return fmt.Sprintf("%s:%d", host, port), nil
 }

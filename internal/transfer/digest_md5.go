@@ -1,12 +1,15 @@
 package transfer
 
 import (
+	"bytes"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 
@@ -14,11 +17,18 @@ import (
 )
 
 const (
-	saslIntegrityPrefixLength = 4
-	macDataLen                = 4
-	macHMACLen                = 10
-	macMsgTypeLen             = 2
-	macSeqNumLen              = 4
+	macDataLen    = 4
+	macHMACLen    = 10
+	macMsgTypeLen = 2
+	macSeqNumLen  = 4
+
+	macTrailerLen = macHMACLen + macMsgTypeLen + macSeqNumLen
+
+	// maxProtectedRecordLength is the largest packet plus the trailer: the
+	// DataNode wraps each write, at most one packet, as one record. The 16 MiB
+	// packet limit covers the payload and header lengths, not the 2-byte
+	// header length field.
+	maxProtectedRecordLength = 16<<20 + 2 + macTrailerLen
 )
 
 var macMsgType = [2]byte{0x00, 0x01}
@@ -28,6 +38,39 @@ type digestMD5Conn interface {
 	decode(input []byte) ([]byte, error)
 }
 
+// readRecord reads one length-prefixed record from r and leaves its decoded
+// plaintext in buf. On error buf is left empty.
+func readRecord(r io.Reader, buf *bytes.Buffer, decode func([]byte) ([]byte, error)) error {
+	buf.Reset()
+
+	var length int32
+	err := binary.Read(r, binary.BigEndian, &length)
+	if err != nil {
+		return err
+	}
+	if length < macTrailerLen || length > maxProtectedRecordLength {
+		return fmt.Errorf("%w: record of %d bytes, expected %d to %d", errInvalidResponse, length, macTrailerLen, maxProtectedRecordLength)
+	}
+
+	_, err = io.CopyN(buf, r, int64(length))
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		buf.Reset()
+		return err
+	}
+
+	decoded, err := decode(buf.Bytes())
+	if err != nil {
+		buf.Reset()
+		return err
+	}
+
+	buf.Truncate(len(decoded))
+	return nil
+}
+
 // digestMD5Handshake represents the negotiation state in a token-digestmd5
 // authentication flow.
 type digestMD5Handshake struct {
@@ -35,6 +78,10 @@ type digestMD5Handshake struct {
 	passwd   string
 	hostname string
 	service  string
+
+	// requiredQop, if set, is the only qop the client accepts; otherwise the
+	// DataNode's first one is used.
+	requiredQop string
 
 	token *sasl.Challenge
 
@@ -48,6 +95,17 @@ func (d *digestMD5Handshake) challengeStep1(challenge []byte) ([]byte, error) {
 	d.token, err = sasl.ParseChallenge(challenge)
 	if err != nil {
 		return nil, err
+	}
+
+	if d.requiredQop != "" {
+		offered := false
+		for _, qop := range d.token.Qop {
+			offered = offered || qop == d.requiredQop
+		}
+		if !offered {
+			return nil, fmt.Errorf("negotiating data protection: qop %s not offered: %v", d.requiredQop, d.token.Qop)
+		}
+		d.token.Qop = sasl.Qops{d.requiredQop}
 	}
 
 	d.cnonce, err = genCnonce()
@@ -70,13 +128,12 @@ func (d *digestMD5Handshake) challengeStep1(challenge []byte) ([]byte, error) {
 
 // challengeStep2 implements step two of RFC 2831.
 func (d *digestMD5Handshake) challengeStep2(challenge []byte) error {
-	rspauth := strings.Split(string(challenge), "=")
-
-	if rspauth[0] != "rspauth" {
+	rspauth, ok := strings.CutPrefix(string(challenge), "rspauth=")
+	if !ok {
 		return fmt.Errorf("rspauth not in '%s'", string(challenge))
 	}
 
-	if rspauth[1] != d.compute(false) {
+	if rspauth != d.compute(false) {
 		return errors.New("rspauth did not match digest")
 	}
 

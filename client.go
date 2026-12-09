@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/colinmarc/hdfs/v2/hadoopconf"
@@ -42,8 +43,10 @@ type Client struct {
 	leaderNamenode *rpc.NamenodeConnection
 	options        ClientOptions
 
-	defaults      *hdfs.FsServerDefaultsProto
-	encryptionKey *hdfs.DataEncryptionKeyProto
+	defaults *hdfs.FsServerDefaultsProto
+
+	encryptionKeyLock sync.Mutex
+	encryptionKey     *hdfs.DataEncryptionKeyProto
 
 	http *http.Client
 }
@@ -123,6 +126,14 @@ type ClientOptions struct {
 	// when it is opened for reading. Zero selects rpc.DefaultMaxResponseLength (128 MB); a file of
 	// very many blocks may need more.
 	NamenodeMaxResponseLength uint32
+	// The connect timeout and the read timeout of each KMS connection, as
+	// hadoop.security.kms.client.timeout is for the Java client: connecting,
+	// and each read, fail once they wait this long; a request as a whole has
+	// no limit. Zero selects DefaultKMSTimeout; a negative value waits
+	// indefinitely, as 0 does in the Hadoop configuration. ClientOptionsFromConf
+	// sets it from hadoop.security.kms.client.timeout, and with an invalid
+	// value every KMS call fails, as in the Java client.
+	KMSTimeout time.Duration
 
 	// skipSaslForPrivilegedDatanodePorts implements a strange edge case present
 	// in the official java client. If data.transfer.protection is set but not
@@ -130,6 +141,11 @@ type ClientOptions struct {
 	// port, the client connects without doing a SASL handshake. This field is
 	// only set by ClientOptionsFromConf.
 	skipSaslForPrivilegedDatanodePorts bool
+
+	// kmsTimeoutErr is set by ClientOptionsFromConf for an invalid
+	// hadoop.security.kms.client.timeout, and fails every KMS call, as in the
+	// Java client.
+	kmsTimeoutErr error
 }
 
 // ClientOptionsFromConf attempts to load any relevant configuration options
@@ -205,6 +221,10 @@ func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 	} else {
 		// See the comment for this property above.
 		options.skipSaslForPrivilegedDatanodePorts = true
+	}
+
+	if value, ok := conf["hadoop.security.kms.client.timeout"]; ok {
+		options.KMSTimeout, options.kmsTimeoutErr = kmsTimeoutFromConf(value)
 	}
 
 	return options
@@ -332,8 +352,7 @@ func newClientInt(options ClientOptions, nnAddresses []string, leaderAddress str
 		return nil, errors.New("cant create cookie jar")
 	}
 
-	// Not extending ClientOptions to preserve compatibility, so timeouts not configured.
-	httpClient := &http.Client{Jar: jar}
+	httpClient := newKMSHTTPClient(jar, kmsTimeout(options.KMSTimeout))
 
 	c := &Client{namenode: namenodeConn, leaderNamenode: leaderConn, options: options, http: httpClient}
 
@@ -463,8 +482,17 @@ func (c *Client) CopyToRemote(src string, dst string) error {
 	return remote.Close()
 }
 
-func (c *Client) fetchDataEncryptionKey() (*hdfs.DataEncryptionKeyProto, error) {
-	if c.encryptionKey != nil {
+// fetchDataEncryptionKey returns the cached data encryption key, and asks the
+// namenode for a new one when there is none, the cached one has expired, or
+// the cached one is unknown, a key a datanode did not know. Concurrent
+// callers wait for one request.
+func (c *Client) fetchDataEncryptionKey(unknown *hdfs.DataEncryptionKeyProto) (*hdfs.DataEncryptionKeyProto, error) {
+	c.encryptionKeyLock.Lock()
+	defer c.encryptionKeyLock.Unlock()
+
+	// The expiry date is in milliseconds since the epoch.
+	if c.encryptionKey != nil && c.encryptionKey != unknown &&
+		int64(c.encryptionKey.GetExpiryDate()) >= time.Now().UnixMilli() {
 		return c.encryptionKey, nil
 	}
 
@@ -494,21 +522,40 @@ func (c *Client) wrapDatanodeDial(dc dialContext, token *hadoop.TokenProto) (dia
 	}
 
 	if wrap {
-		key, err := c.fetchDataEncryptionKey()
-		if err != nil {
-			return nil, err
-		}
+		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+			key, err := c.fetchDataEncryptionKey(nil)
+			if err != nil {
+				return nil, err
+			}
 
-		return (&transfer.SaslDialer{
-			DialFunc:                  dc,
-			Key:                       key,
-			Token:                     token,
-			EnforceQop:                c.options.DataTransferProtection,
-			SkipSaslOnPrivilegedPorts: c.options.skipSaslForPrivilegedDatanodePorts,
-		}).DialContext, nil
+			conn, err := c.saslDial(ctx, dc, token, key, network, addr)
+			if errors.Is(err, transfer.ErrUnknownEncryptionKey) {
+				// The datanode refuses the key in the handshake, before any
+				// block operation is sent, so dialing again repeats nothing.
+				key, err = c.fetchDataEncryptionKey(key)
+				if err != nil {
+					return nil, err
+				}
+
+				conn, err = c.saslDial(ctx, dc, token, key, network, addr)
+			}
+
+			return conn, err
+		}, nil
 	}
 
 	return dc, nil
+}
+
+func (c *Client) saslDial(ctx context.Context, dc dialContext, token *hadoop.TokenProto,
+	key *hdfs.DataEncryptionKeyProto, network, addr string) (net.Conn, error) {
+	return (&transfer.SaslDialer{
+		DialFunc:                  dc,
+		Key:                       key,
+		Token:                     token,
+		EnforceQop:                c.options.DataTransferProtection,
+		SkipSaslOnPrivilegedPorts: c.options.skipSaslForPrivilegedDatanodePorts,
+	}).DialContext(ctx, network, addr)
 }
 
 // executeWithLeaderFallback sends an rpc call to the client's namenode and,
@@ -527,5 +574,8 @@ func (c *Client) executeWithLeaderFallback(method string, req proto.Message, res
 
 // Close terminates all underlying socket connections to remote server.
 func (c *Client) Close() error {
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
 	return errors.Join(c.namenode.Close(), c.leaderNamenode.Close())
 }

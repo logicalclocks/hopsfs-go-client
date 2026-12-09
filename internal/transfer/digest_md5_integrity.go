@@ -8,19 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"io"
 	"net"
-	"syscall"
 	"time"
 )
 
 // digestMD5IntegrityConn returns a net.Conn wrapper that peforms md5-digest
 // integrity checks on data passing over it.
 type digestMD5IntegrityConn struct {
-	conn         net.Conn
-	readDeadline time.Time
+	conn net.Conn
 
 	readBuf  bytes.Buffer
+	readErr  error
 	writeBuf bytes.Buffer
 
 	sendSeqNum int
@@ -51,12 +49,10 @@ func (d *digestMD5IntegrityConn) RemoteAddr() net.Addr {
 }
 
 func (d *digestMD5IntegrityConn) SetDeadline(t time.Time) error {
-	d.readDeadline = t
 	return d.conn.SetDeadline(t)
 }
 
 func (d *digestMD5IntegrityConn) SetReadDeadline(t time.Time) error {
-	d.readDeadline = t
 	return d.conn.SetReadDeadline(t)
 }
 
@@ -81,42 +77,29 @@ func (d *digestMD5IntegrityConn) Write(b []byte) (n int, err error) {
 	binary.Write(&d.writeBuf, binary.BigEndian, int32(d.sendSeqNum))
 
 	d.sendSeqNum++
-	wr, err := d.writeBuf.WriteTo(d.conn)
-	return int(wr), err
+	_, err = d.writeBuf.WriteTo(d.conn)
+	if err != nil {
+		return 0, err
+	}
+
+	return inputLen, nil
 }
 
-// Read will decode the underlying bytes and then copy them from our
-// buffer into the provided byte slice
+// Read returns plaintext left over from the last record, or reads and checks
+// the next one. After a failed read every later Read returns the same error.
 func (d *digestMD5IntegrityConn) Read(b []byte) (int, error) {
-	if !d.readDeadline.IsZero() && d.readDeadline.Before(time.Now()) {
-		return 0, syscall.ETIMEDOUT
+	if len(b) == 0 {
+		return 0, nil
 	}
 
-	n, err := d.readBuf.Read(b)
-	if len(b) == n || (err != nil && err != io.EOF) {
-		return n, err
+	for d.readBuf.Len() == 0 {
+		if d.readErr != nil {
+			return 0, d.readErr
+		}
+		d.readErr = readRecord(d.conn, &d.readBuf, d.decode)
 	}
 
-	var sz int32
-	err = binary.Read(d.conn, binary.BigEndian, &sz)
-	if err != nil {
-		return n, err
-	}
-
-	d.readBuf.Reset()
-	d.readBuf.Grow(int(sz))
-	_, err = io.CopyN(&d.readBuf, d.conn, int64(sz))
-	if err != nil {
-		return n, err
-	}
-
-	decoded, err := d.decode(d.readBuf.Bytes())
-	if err != nil {
-		return n, err
-	}
-
-	d.readBuf.Truncate(len(decoded))
-	return d.readBuf.Read(b[n:])
+	return d.readBuf.Read(b)
 }
 
 // decode will decode a message from the server and perform the integrity
@@ -125,7 +108,7 @@ func (d *digestMD5IntegrityConn) Read(b []byte) (int, error) {
 // copied to a new slice before calling decode again
 func (d *digestMD5IntegrityConn) decode(input []byte) ([]byte, error) {
 	inputLen := len(input)
-	if inputLen < saslIntegrityPrefixLength {
+	if inputLen < macTrailerLen {
 		return nil, fmt.Errorf("Input length smaller than the integrity prefix")
 	}
 

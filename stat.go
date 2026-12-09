@@ -66,8 +66,12 @@ func (fi *FileInfo) Size() int64 {
 	return int64(fi.status.GetLength())
 }
 
+// Mode returns the permission bits and the sticky bit in the layout Chmod
+// takes (sticky is 01000, not os.ModeSticky), plus os.ModeDir for a directory.
 func (fi *FileInfo) Mode() os.FileMode {
-	mode := os.FileMode(fi.status.GetPermission().GetPerm())
+	// The namenode sets its ACL and encryption flags above the sticky bit
+	// (FsPermissionExtension); like Java's FsPermission, the mode leaves them out.
+	mode := os.FileMode(fi.status.GetPermission().GetPerm() & 01777)
 	if fi.IsDir() {
 		mode |= os.ModeDir
 	}

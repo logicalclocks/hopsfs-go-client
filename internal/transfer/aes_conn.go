@@ -3,6 +3,7 @@ package transfer
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"fmt"
 	"net"
 	"time"
 )
@@ -15,6 +16,10 @@ type aesConn struct {
 }
 
 func newAesConn(conn net.Conn, inKey, outKey, inIv, outIv []byte) (net.Conn, error) {
+	if len(inIv) != aes.BlockSize || len(outIv) != aes.BlockSize {
+		return nil, fmt.Errorf("negotiating data protection: AES IVs of %d and %d bytes, expected %d", len(inIv), len(outIv), aes.BlockSize)
+	}
+
 	c := &aesConn{conn: conn}
 
 	encBlock, err := aes.NewCipher(inKey)
