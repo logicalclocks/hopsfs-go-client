@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"log"
 	"math"
 	"math/rand"
 	"net"
+	"os"
 	"strconv"
 
 	"encoding/base64"
@@ -77,9 +79,15 @@ func kmsTimeoutFromConf(value string) (time.Duration, error) {
 
 // newKMSHTTPClient returns the HTTP client for KMS calls, with the timeouts of
 // the Java client's KMSClientProvider: connecting, and each read on a
-// connection, fail once they wait longer than timeout, and a request as a
-// whole has no limit. A zero timeout waits indefinitely.
-func newKMSHTTPClient(jar http.CookieJar, timeout time.Duration) *http.Client {
+// connection, fail once they wait longer than options.KMSTimeout, and a
+// request as a whole has no limit.
+//
+// With options.TLS, HTTPS connections also trust the CA bundle and present
+// the client certificate. An error is the reason the bundle could not be
+// used: the client is still returned and serves a plain HTTP KMS.
+func newKMSHTTPClient(jar http.CookieJar, options ClientOptions) (*http.Client, error) {
+	timeout := kmsTimeout(options.KMSTimeout)
+
 	// http.DefaultTransport's settings, such as a proxy or TLS roots an
 	// application set on it.
 	var transport *http.Transport
@@ -111,7 +119,53 @@ func newKMSHTTPClient(jar http.CookieJar, timeout time.Duration) *http.Client {
 	if transport.TLSClientConfig != nil {
 		transport.TLSClientConfig.NextProtos = nil
 	}
-	return &http.Client{Jar: jar, Transport: transport}
+
+	var tlsErr error
+	if options.TLS {
+		tlsErr = setKMSClientTLS(transport, options)
+	}
+	return &http.Client{Jar: jar, Transport: transport}, tlsErr
+}
+
+// setKMSClientTLS makes transport trust options.RootCABundle, on top of the
+// roots it trusts already, and present options.ClientCertificate to a KMS
+// that asks for a certificate. Unlike on a namenode connection, the server's
+// host name is verified.
+func setKMSClientTLS(transport *http.Transport, options ClientOptions) error {
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	config := transport.TLSClientConfig
+
+	// The files are read on each handshake, as for a namenode connection, so
+	// that a renewed certificate is used without a new client.
+	config.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert, err := tls.LoadX509KeyPair(options.ClientCertificate, options.ClientKey)
+		if err != nil {
+			return nil, fmt.Errorf("loading client certificate %s and key %s: %w",
+				options.ClientCertificate, options.ClientKey, err)
+		}
+		return &cert, nil
+	}
+	// A resumed session skips the certificate request, and would keep the
+	// certificate of the session it resumes.
+	config.ClientSessionCache = nil
+
+	bundle, err := os.ReadFile(options.RootCABundle)
+	if err != nil {
+		return fmt.Errorf("reading root CA bundle: %w", err)
+	}
+	roots := config.RootCAs
+	if roots != nil {
+		roots = roots.Clone()
+	} else if roots, err = x509.SystemCertPool(); err != nil {
+		roots = x509.NewCertPool()
+	}
+	if !roots.AppendCertsFromPEM(bundle) {
+		return fmt.Errorf("no certificate in root CA bundle %s", options.RootCABundle)
+	}
+	config.RootCAs = roots
+	return nil
 }
 
 // readTimeoutConn fails a read that waits longer than timeout for data, as a
@@ -268,6 +322,10 @@ func (c *Client) kmsRequest(url string, requestBody []byte) ([]byte, int, error)
 }
 
 func (c *Client) kmsDecrypt(url string, requestBody []byte) ([]byte, error) {
+	if c.kmsTLSErr != nil && strings.HasPrefix(url, "https://") {
+		return nil, c.kmsTLSErr
+	}
+
 	responseBody, statusCode, err := c.kmsRequest(url, requestBody)
 	if err != nil {
 		return nil, err
