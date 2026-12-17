@@ -79,13 +79,15 @@ func kmsTimeoutFromConf(value string) (time.Duration, error) {
 
 // newKMSHTTPClient returns the HTTP client for KMS calls, with the timeouts of
 // the Java client's KMSClientProvider: connecting, and each read on a
-// connection, fail once they wait longer than options.KMSTimeout, and a
-// request as a whole has no limit.
+// connection, fail once they wait longer than kmsTimeout(options.KMSTimeout),
+// and a request as a whole has no limit.
 //
-// With options.TLS, HTTPS connections also trust the CA bundle and present
-// the client certificate. An error is the reason the bundle could not be
-// used: the client is still returned and serves a plain HTTP KMS.
-func newKMSHTTPClient(jar http.CookieJar, options ClientOptions) (*http.Client, error) {
+// With options.TLS, HTTPS connections trust options.RootCABundle on top of
+// the roots trusted already, present options.ClientCertificate to a KMS that
+// asks for a certificate, and verify the server against the host name in the
+// request. A bundle that cannot be used fails every HTTPS connection with the
+// reason; a plain HTTP KMS is served regardless.
+func newKMSHTTPClient(jar http.CookieJar, options ClientOptions) *http.Client {
 	timeout := kmsTimeout(options.KMSTimeout)
 
 	// http.DefaultTransport's settings, such as a proxy or TLS roots an
@@ -120,25 +122,30 @@ func newKMSHTTPClient(jar http.CookieJar, options ClientOptions) (*http.Client, 
 		transport.TLSClientConfig.NextProtos = nil
 	}
 
-	var tlsErr error
 	if options.TLS {
-		tlsErr = setKMSClientTLS(transport, options)
+		if err := setKMSClientTLS(transport, options); err != nil {
+			transport.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+				return nil, err
+			}
+		}
 	}
-	return &http.Client{Jar: jar, Transport: transport}, tlsErr
+	return &http.Client{Jar: jar, Transport: transport}
 }
 
-// setKMSClientTLS makes transport trust options.RootCABundle, on top of the
-// roots it trusts already, and present options.ClientCertificate to a KMS
-// that asks for a certificate. Unlike on a namenode connection, the server's
-// host name is verified.
 func setKMSClientTLS(transport *http.Transport, options ClientOptions) error {
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}
 	config := transport.TLSClientConfig
 
-	// The files are read on each handshake, as for a namenode connection, so
-	// that a renewed certificate is used without a new client.
+	// The client identifies itself to this server, so the server is always
+	// verified, against the host of each request, whatever
+	// http.DefaultTransport sets.
+	config.InsecureSkipVerify = false
+	config.ServerName = ""
+
+	// Read on each handshake, so that a renewed certificate is used without
+	// a new client.
 	config.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 		cert, err := tls.LoadX509KeyPair(options.ClientCertificate, options.ClientKey)
 		if err != nil {
@@ -322,10 +329,6 @@ func (c *Client) kmsRequest(url string, requestBody []byte) ([]byte, int, error)
 }
 
 func (c *Client) kmsDecrypt(url string, requestBody []byte) ([]byte, error) {
-	if c.kmsTLSErr != nil && strings.HasPrefix(url, "https://") {
-		return nil, c.kmsTLSErr
-	}
-
 	responseBody, statusCode, err := c.kmsRequest(url, requestBody)
 	if err != nil {
 		return nil, err

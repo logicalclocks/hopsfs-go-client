@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,7 +35,7 @@ type testCert struct {
 	chain [][]byte
 }
 
-var testCertSerial int64
+var testCertSerial atomic.Int64
 
 // newTestCert issues a certificate from template, signed by parent, or by
 // itself when parent is nil.
@@ -42,8 +43,7 @@ func newTestCert(t *testing.T, template x509.Certificate, parent *testCert) *tes
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
-	testCertSerial++
-	template.SerialNumber = big.NewInt(testCertSerial)
+	template.SerialNumber = big.NewInt(testCertSerial.Add(1))
 	template.NotBefore = time.Now().Add(-time.Hour)
 	template.NotAfter = time.Now().Add(time.Hour)
 
@@ -127,7 +127,7 @@ func newKMSTLSFixture(t *testing.T) *kmsTLSFixture {
 	f.intermediate = newTestCA(t, "intermediate", f.root)
 	f.options = ClientOptions{
 		User:              "test",
-		KMSTimeout:        testKMSTimeout,
+		KMSTimeout:        10 * time.Second,
 		TLS:               true,
 		RootCABundle:      filepath.Join(dir, "root_ca.pem"),
 		ClientCertificate: filepath.Join(dir, "certificate_bundle.pem"),
@@ -179,13 +179,12 @@ func (f *kmsTLSFixture) localhostCert(t *testing.T) *testCert {
 func tlsKMSClient(t *testing.T, options ClientOptions, providerURI string) *Client {
 	jar, err := cookiejar.New(nil)
 	require.NoError(t, err)
-	httpClient, tlsErr := newKMSHTTPClient(jar, options)
+	httpClient := newKMSHTTPClient(jar, options)
 	t.Cleanup(httpClient.CloseIdleConnections)
 	return &Client{
-		options:   options,
-		http:      httpClient,
-		kmsTLSErr: tlsErr,
-		defaults:  &hdfs.FsServerDefaultsProto{KeyProviderUri: proto.String(providerURI)},
+		options:  options,
+		http:     httpClient,
+		defaults: &hdfs.FsServerDefaultsProto{KeyProviderUri: proto.String(providerURI)},
 	}
 }
 
@@ -260,13 +259,17 @@ func TestKMSRejectsUnknownAuthority(t *testing.T) {
 	assert.True(t, errors.As(err, &authorityErr), "%v", err)
 }
 
-// A root CA bundle that cannot be used fails the calls to an HTTPS KMS, and
-// only those.
+// A root CA bundle that cannot be used fails the requests to an HTTPS KMS,
+// those a plain HTTP KMS redirects there included, and no others.
 func TestKMSUnusableRootCABundle(t *testing.T) {
 	f := newKMSTLSFixture(t)
 	httpsServer, _ := f.kmsServer(t, f.localhostCert(t), serveKMSKey)
 	httpServer := httptest.NewServer(http.HandlerFunc(serveKMSKey))
 	defer httpServer.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, httpsServer.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
 
 	empty := filepath.Join(t.TempDir(), "empty.pem")
 	require.NoError(t, os.WriteFile(empty, []byte("no certificate here"), 0600))
@@ -278,6 +281,12 @@ func TestKMSUnusableRootCABundle(t *testing.T) {
 
 		client := tlsKMSClient(t, options, httpsKMSProvider(httpsServer, "127.0.0.1"))
 		_, err := client.kmsGetKey(testFileEncryptionInfo())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), bundle)
+		assert.Equal(t, bundle == missing, errors.Is(err, os.ErrNotExist))
+
+		client = tlsKMSClient(t, options, kmsProvider(redirector, "127.0.0.1"))
+		_, err = client.kmsGetKey(testFileEncryptionInfo())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), bundle)
 
@@ -299,21 +308,51 @@ func TestKMSMismatchedClientKey(t *testing.T) {
 	assert.Contains(t, err.Error(), f.options.ClientKey)
 }
 
-// A KMS whose certificate is from a root the application set on
-// http.DefaultTransport stays trusted when the client has a CA bundle.
+// setDefaultTransportTLS sets the TLS config of http.DefaultTransport, which
+// a KMS client copies when it is created, until the test ends.
+func setDefaultTransportTLS(t *testing.T, config *tls.Config) {
+	defaultTransport := http.DefaultTransport.(*http.Transport)
+	orig := defaultTransport.TLSClientConfig
+	t.Cleanup(func() { defaultTransport.TLSClientConfig = orig })
+	defaultTransport.TLSClientConfig = config
+}
+
+// The roots an application set on http.DefaultTransport stay trusted, and
+// the bundle is not added to the application's own pool.
 func TestKMSKeepsDefaultTransportRoots(t *testing.T) {
 	f := newKMSTLSFixture(t)
 	public := newTestCA(t, "public root", nil)
 	server, _ := f.kmsServer(t, newTestServerCert(t, public, nil, net.IPv4(127, 0, 0, 1)), serveKMSKey)
-
-	defaultTransport := http.DefaultTransport.(*http.Transport)
-	orig := defaultTransport.TLSClientConfig
-	t.Cleanup(func() { defaultTransport.TLSClientConfig = orig })
-	defaultTransport.TLSClientConfig = &tls.Config{RootCAs: public.pool()}
+	appRoots := public.pool()
+	setDefaultTransportTLS(t, &tls.Config{RootCAs: appRoots})
 
 	client := tlsKMSClient(t, f.options, httpsKMSProvider(server, "127.0.0.1"))
 	_, err := client.kmsGetKey(testFileEncryptionInfo())
 	assert.NoError(t, err)
+	assert.True(t, appRoots.Equal(public.pool()))
+}
+
+// Settings on http.DefaultTransport that would skip the verification of the
+// KMS, or verify it against another name, or resume a session without
+// presenting the current certificate, do not reach a client with TLS set.
+func TestKMSIgnoresDefaultTransportVerificationSettings(t *testing.T) {
+	f := newKMSTLSFixture(t)
+	elsewhere := newTestServerCert(t, f.root, []string{"kms.example.com"})
+	server, _ := f.kmsServer(t, elsewhere, serveKMSKey)
+
+	for name, config := range map[string]*tls.Config{
+		"InsecureSkipVerify": {InsecureSkipVerify: true},
+		"ServerName":         {ServerName: "kms.example.com"},
+	} {
+		config.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+		setDefaultTransportTLS(t, config)
+		client := tlsKMSClient(t, f.options, httpsKMSProvider(server, "127.0.0.1"))
+		assert.Nil(t, client.http.Transport.(*http.Transport).TLSClientConfig.ClientSessionCache, name)
+
+		_, err := client.kmsGetKey(testFileEncryptionInfo())
+		var nameErr x509.HostnameError
+		assert.True(t, errors.As(err, &nameErr), "%s: %v", name, err)
+	}
 }
 
 // A KMS that also wants its authentication cookie gets the OPTIONS call and
@@ -342,15 +381,15 @@ func TestKMSAuthRetryOverTLS(t *testing.T) {
 	enc, err := client.kmsGetKey(testFileEncryptionInfo())
 	require.NoError(t, err)
 	assert.Equal(t, []byte("0123456789abcdef"), enc.key)
+	mu.Lock()
 	assert.Equal(t, []string{"POST", "OPTIONS", "POST"}, methods)
+	mu.Unlock()
 	for _, chain := range peers() {
 		require.NotEmpty(t, chain)
 		assert.Equal(t, "test", chain[0].Subject.CommonName)
 	}
 }
 
-// NewClient gives the KMS client the certificates it gives the namenode
-// connection.
 func TestNewClientPassesTLSOptionsToKMS(t *testing.T) {
 	f := newKMSTLSFixture(t)
 	server, peers := f.kmsServer(t, f.localhostCert(t), serveKMSKey)

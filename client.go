@@ -48,9 +48,6 @@ type Client struct {
 	encryptionKey     *hdfs.DataEncryptionKeyProto
 
 	http *http.Client
-	// kmsTLSErr fails every call to an HTTPS KMS: options.TLS is set and the
-	// root CA bundle could not be used.
-	kmsTLSErr error
 }
 
 // ClientOptions represents the configurable options for a client.
@@ -327,9 +324,9 @@ func newClientInt(options ClientOptions, nnAddresses []string, leaderAddress str
 		return nil, errors.New("cant create cookie jar")
 	}
 
-	httpClient, kmsTLSErr := newKMSHTTPClient(jar, options)
+	httpClient := newKMSHTTPClient(jar, options)
 
-	c := &Client{namenode: namenodeConn, leaderNamenode: leaderConn, options: options, http: httpClient, kmsTLSErr: kmsTLSErr}
+	c := &Client{namenode: namenodeConn, leaderNamenode: leaderConn, options: options, http: httpClient}
 
 	// set epoch
 	_ = c.setEpoch()
