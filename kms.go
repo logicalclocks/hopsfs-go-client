@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"log"
 	"math"
 	"math/rand"
 	"net"
+	"os"
 	"strconv"
 
 	"encoding/base64"
@@ -77,9 +79,17 @@ func kmsTimeoutFromConf(value string) (time.Duration, error) {
 
 // newKMSHTTPClient returns the HTTP client for KMS calls, with the timeouts of
 // the Java client's KMSClientProvider: connecting, and each read on a
-// connection, fail once they wait longer than timeout, and a request as a
-// whole has no limit. A zero timeout waits indefinitely.
-func newKMSHTTPClient(jar http.CookieJar, timeout time.Duration) *http.Client {
+// connection, fail once they wait longer than kmsTimeout(options.KMSTimeout),
+// and a request as a whole has no limit.
+//
+// With options.TLS, HTTPS connections trust options.RootCABundle on top of
+// the roots trusted already, present options.ClientCertificate to a KMS that
+// asks for a certificate, and verify the server against the host name in the
+// request. A bundle that cannot be used fails every HTTPS connection with the
+// reason; a plain HTTP KMS is served regardless.
+func newKMSHTTPClient(jar http.CookieJar, options ClientOptions) *http.Client {
+	timeout := kmsTimeout(options.KMSTimeout)
+
 	// http.DefaultTransport's settings, such as a proxy or TLS roots an
 	// application set on it.
 	var transport *http.Transport
@@ -111,7 +121,58 @@ func newKMSHTTPClient(jar http.CookieJar, timeout time.Duration) *http.Client {
 	if transport.TLSClientConfig != nil {
 		transport.TLSClientConfig.NextProtos = nil
 	}
+
+	if options.TLS {
+		if err := setKMSClientTLS(transport, options); err != nil {
+			transport.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+				return nil, err
+			}
+		}
+	}
 	return &http.Client{Jar: jar, Transport: transport}
+}
+
+func setKMSClientTLS(transport *http.Transport, options ClientOptions) error {
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	config := transport.TLSClientConfig
+
+	// The client identifies itself to this server, so the server is always
+	// verified, against the host of each request, whatever
+	// http.DefaultTransport sets.
+	config.InsecureSkipVerify = false
+	config.ServerName = ""
+
+	// Read on each handshake, so that a renewed certificate is used without
+	// a new client.
+	config.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert, err := tls.LoadX509KeyPair(options.ClientCertificate, options.ClientKey)
+		if err != nil {
+			return nil, fmt.Errorf("loading client certificate %s and key %s: %w",
+				options.ClientCertificate, options.ClientKey, err)
+		}
+		return &cert, nil
+	}
+	// A resumed session skips the certificate request, and would keep the
+	// certificate of the session it resumes.
+	config.ClientSessionCache = nil
+
+	bundle, err := os.ReadFile(options.RootCABundle)
+	if err != nil {
+		return fmt.Errorf("reading root CA bundle: %w", err)
+	}
+	roots := config.RootCAs
+	if roots != nil {
+		roots = roots.Clone()
+	} else if roots, err = x509.SystemCertPool(); err != nil {
+		roots = x509.NewCertPool()
+	}
+	if !roots.AppendCertsFromPEM(bundle) {
+		return fmt.Errorf("no certificate in root CA bundle %s", options.RootCABundle)
+	}
+	config.RootCAs = roots
+	return nil
 }
 
 // readTimeoutConn fails a read that waits longer than timeout for data, as a
