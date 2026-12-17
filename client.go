@@ -107,8 +107,8 @@ type ClientOptions struct {
 	// Use SSL
 	TLS bool
 	// if TLS is set then also set the following parameters. They are used on
-	// namenode and datanode connections and on connections to an HTTPS KMS,
-	// whose host name must match its certificate.
+	// namenode connections and on connections to an HTTPS KMS. The KMS
+	// certificate must be issued for the host name in the key provider address.
 	RootCABundle      string
 	ClientCertificate string
 	ClientKey         string
