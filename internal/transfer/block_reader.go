@@ -111,8 +111,7 @@ func (br *BlockReader) Read(b []byte) (int, error) {
 		if br.stream == nil {
 			// A retry attempt starts only within the budget, whose last attempt
 			// is at its end, and before the read deadline: an attempt at or after
-			// the deadline could not read anything, and its dial and handshake
-			// are not bounded by the deadline.
+			// the deadline could not read anything.
 			if !br.retryStart.IsZero() {
 				t := now()
 				if t.After(br.retryStart.Add(cloudReadBudget)) ||
@@ -322,8 +321,21 @@ func (br *BlockReader) connectNext() error {
 		br.DialFunc = (&net.Dialer{}).DialContext
 	}
 
-	conn, err := br.DialFunc(context.Background(), "tcp", address)
+	ctx := context.Background()
+	if !br.deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, br.deadline)
+		defer cancel()
+	}
+	conn, err := br.DialFunc(ctx, "tcp", address)
 	if err != nil {
+		return err
+	}
+
+	// Before the handshake, which a datanode that hangs never answers.
+	err = conn.SetDeadline(br.deadline)
+	if err != nil {
+		conn.Close()
 		return err
 	}
 
@@ -394,12 +406,6 @@ func (br *BlockReader) connectNext() error {
 			conn.Close()
 			return err
 		}
-	}
-
-	err = conn.SetDeadline(br.deadline)
-	if err != nil {
-		conn.Close()
-		return err
 	}
 
 	br.stream = stream
