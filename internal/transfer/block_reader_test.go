@@ -6,12 +6,14 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	hadoop_common "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_common"
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -286,6 +288,37 @@ func TestReadHandshakeFailureClosesConnection(t *testing.T) {
 	}
 }
 
+// A datanode that takes the connection and never answers holds a read until its
+// deadline, in the SASL negotiation as in the read request.
+func TestReadHandshakeEndsAtTheDeadline(t *testing.T) {
+	silent := func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		t.Cleanup(func() { server.Close() })
+		go io.Copy(io.Discard, server)
+		return client, nil
+	}
+	sasl := &SaslDialer{DialFunc: silent, EnforceQop: "privacy", Token: &hadoop_common.TokenProto{}}
+	for name, dial := range map[string]func(context.Context, string, string) (net.Conn, error){
+		"read request": silent, "sasl": sasl.DialContext,
+	} {
+		t.Run(name, func(t *testing.T) {
+			br := &BlockReader{ClientName: "cl", Block: readBlock("", 4, 50010), DialFunc: dial}
+			require.NoError(t, br.SetDeadline(time.Now().Add(200*time.Millisecond)))
+			done := make(chan error, 1)
+			go func() {
+				_, err := br.Read(make([]byte, 4))
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the read did not end at its deadline")
+			}
+		})
+	}
+}
+
 // The read starts at the chunk holding the requested offset; any other first
 // chunk offset is an invalid response. The fake DataNode uses 512-byte chunks.
 func TestReadFirstChunkOffset(t *testing.T) {
@@ -409,7 +442,9 @@ type fakeClock struct {
 }
 
 func useFakeClock(t *testing.T) *fakeClock {
-	c := &fakeClock{start: time.Unix(1000000, 0), t: time.Unix(1000000, 0)}
+	// Ahead of the real clock, which the connections keep: a deadline on this clock never ends them.
+	start := time.Now().Add(time.Hour).Round(0)
+	c := &fakeClock{start: start, t: start}
 	origNow, origSleep := now, sleep
 	now = func() time.Time { return c.t }
 	sleep = func(d time.Duration) {
