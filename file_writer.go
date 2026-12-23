@@ -573,6 +573,8 @@ func (f *FileWriter) closeInt() error {
 		Src:        proto.String(f.name),
 		ClientName: proto.String(f.client.namenode.ClientName),
 		Last:       lastBlock,
+		// The name can be another file's by now: the namenode finds the file by its id.
+		FileId: f.fileId,
 	}
 
 	// Only send data when there is some.
@@ -651,6 +653,7 @@ func (f *FileWriter) addBlockWithRetry(previous *hdfs.ExtendedBlockProto) (*hdfs
 		Src:        proto.String(f.name),
 		ClientName: proto.String(f.client.namenode.ClientName),
 		Previous:   previous,
+		FileId:     f.fileId,
 	}
 
 	addBlockResp := &hdfs.AddBlockResponseProto{}
@@ -681,4 +684,13 @@ func (f *FileWriter) closeBlock() error {
 
 func (f *FileWriter) GetPos() uint64 {
 	return f.pos
+}
+
+// FileId is the id that the namenode gave the file, or 0 if it gave none. The file keeps it when its
+// name goes to another file.
+func (f *FileWriter) FileId() uint64 {
+	if f.fileId == nil {
+		return 0
+	}
+	return *f.fileId
 }
