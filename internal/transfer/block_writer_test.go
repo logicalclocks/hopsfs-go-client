@@ -2,7 +2,10 @@ package transfer
 
 import (
 	"bytes"
+	"io"
+	"net"
 	"testing"
+	"time"
 
 	hadoop "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_common"
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
@@ -35,6 +38,29 @@ func TestPacketSizeAlignment(t *testing.T) {
 	packet := bws.makePacket()
 
 	assert.EqualValues(t, outboundChunkSize-5, len(packet.data))
+}
+
+// A datanode far away acks a packet a round trip after it was sent. The writer
+// goes on sending meanwhile, up to 20 packets.
+func TestWriteGoesOnBeforeTheFirstAck(t *testing.T) {
+	client, datanode := net.Pipe()
+	defer datanode.Close()
+	defer client.Close()
+	go io.Copy(io.Discard, datanode) // takes every packet and acks none
+
+	s := newBlockWriteStream(client, 0)
+	written := make(chan error, 1)
+	go func() {
+		_, err := s.Write(make([]byte, 20*outboundPacketSize))
+		written <- err
+	}()
+
+	select {
+	case err := <-written:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer waits for an ack with less than 20 packets on the way")
+	}
 }
 
 func locatedBlockForWrite(storageIDs []string) *hdfs.LocatedBlockProto {
