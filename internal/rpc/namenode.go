@@ -320,6 +320,15 @@ func (c *NamenodeConnection) handshake(deadline time.Time) error {
 	return err
 }
 
+// dropConn closes the connection and leaves its host eligible for the next
+// dial, unlike markFailure.
+func (c *NamenodeConnection) dropConn() {
+	if c.conn != nil {
+		c.conn.Close()
+		c.conn = nil
+	}
+}
+
 func (c *NamenodeConnection) markFailure(err error) {
 	if c.conn != nil {
 		c.conn.Close()
@@ -362,19 +371,38 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 	retries, subtreeLockWaits := 0, 0
 	var waitingForOwnLockSince time.Time
 	backoff := retriableInitialBackoff
+	// The far side can close a connection left open between calls. That is
+	// not the namenode failing, so the call opens one new connection for it
+	// without the host backoff. sent records a request that went out and got
+	// no answer.
+	redialed, sent := false, false
 	for {
+		reused := c.conn != nil
+		if reused && !redialed && !connAlive(c.conn) {
+			c.dropConn()
+			redialed, reused = true, false
+		}
+
 		err := c.resolveConnection()
 		if err != nil {
-			return err
+			return &ConnectionError{Method: method, Sent: sent, Err: err}
 		}
 
 		err = c.transport.writeRequest(c.conn, method, requestID, epoch, req)
 		if err != nil {
+			// A failed write hands the namenode at most part of the request,
+			// which it does not run.
+			if reused && !redialed {
+				c.dropConn()
+				redialed = true
+				continue
+			}
 			c.markFailure(err)
 			continue
 		}
 
-		err = c.transport.readResponse(c.conn, method, requestID, resp)
+		answer := &countingReader{r: c.conn}
+		err = c.transport.readResponse(answer, method, requestID, resp)
 		if err != nil {
 			if nerr, ok := err.(*NamenodeError); ok {
 				// The namenode answered, so the connection itself is healthy.
@@ -425,9 +453,17 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 			}
 
 			// Anything else (EOF, reset, user timeout, framing error) means
-			// the connection can no longer be trusted.
+			// the connection can no longer be trusted. With no answer byte
+			// read, the namenode may or may not have run the call, so only an
+			// idempotent one is sent again.
+			sent = true
+			if answer.n == 0 && reused && !redialed && idempotentMethods[method] {
+				c.dropConn()
+				redialed = true
+				continue
+			}
 			c.markFailure(err)
-			return err
+			return &ConnectionError{Method: method, Sent: true, Err: err}
 		}
 
 		break
