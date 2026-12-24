@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/ioutil"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -38,6 +39,9 @@ type BlockReader struct {
 	conn      net.Conn
 	deadline  time.Time
 	closed    bool
+	// forgiveTo is the offset up to which a break may date from when the stream
+	// lay aside, zero if it never did.
+	forgiveTo int64
 
 	// retryStart is when retryCloudRead first ran since the last successful
 	// connect, zero if it has not.
@@ -46,6 +50,11 @@ type BlockReader struct {
 }
 
 const maxSkip = 65536
+
+// maxBuffered is more than a socket holds for its reader: Linux lets the receive
+// buffer grow to 6 MiB by default (net.ipv4.tcp_rmem). A proxy on the way has
+// buffers of its own, and with them a break can show later than this.
+const maxBuffered = 8 << 20
 
 const (
 	cloudReadInitialBackoff = 200 * time.Millisecond
@@ -132,6 +141,7 @@ func (br *BlockReader) Read(b []byte) (int, error) {
 		// a partial read (n < len(b)).
 		n, err := br.stream.Read(b)
 		br.Offset += int64(n)
+		ended := connectionEnded(err)
 		// The DataNode was asked for the rest of the block, so like the Java
 		// client's DFSInputStream, an end of stream before it is a failed read.
 		if err == io.EOF && uint64(br.Offset) < br.Block.GetB().GetNumBytes() {
@@ -139,7 +149,7 @@ func (br *BlockReader) Read(b []byte) (int, error) {
 				errInvalidResponse, br.Offset, br.Block.GetB().GetNumBytes())
 		}
 		if err != nil && err != io.EOF {
-			br.dropConn(err)
+			br.dropConn(err, ended)
 			if n > 0 {
 				return n, nil
 			}
@@ -204,6 +214,7 @@ func (br *BlockReader) Skip(fileOldOffset int64, fileNewOffset int64) error {
 		amountToSkip := fileNewOffset - fileOldOffset
 		w, err := io.CopyN(io.Discard, br.stream, amountToSkip)
 		br.Offset += int64(w)
+		ended := connectionEnded(err)
 		if err != nil || w != amountToSkip {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
@@ -213,7 +224,7 @@ func (br *BlockReader) Skip(fileOldOffset int64, fileNewOffset int64) error {
 				err = fmt.Errorf("failed to skip correct number of bytes. Expected to skip: %d, skipped: %d", amountToSkip, w)
 			}
 
-			br.dropConn(err)
+			br.dropConn(err, ended)
 			return err
 		}
 	}
@@ -222,12 +233,54 @@ func (br *BlockReader) Skip(fileOldOffset int64, fileNewOffset int64) error {
 
 // dropConn closes the connection to a DataNode that failed and records the
 // failure, as the Java client closes its block reader before reading from
-// another DataNode; the next connectNext replaces the connection.
-func (br *BlockReader) dropConn(err error) {
+// another DataNode; the next connectNext replaces the connection. ended says that
+// the connection ended, and not that it gave something wrong.
+func (br *BlockReader) dropConn(err error, ended bool) {
 	br.conn.Close()
 	br.conn = nil
 	br.stream = nil
+	if ended && br.Offset < br.forgiveTo {
+		// A connection that ended while nobody read from it says nothing about
+		// the datanode, so every location is tried again.
+		br.forgiveTo = 0
+		br.datanodes = newDatanodeFailover(br.datanodeAddresses())
+		return
+	}
+	br.forgiveTo = 0
 	br.datanodes.recordFailure(err)
+}
+
+// connectionEnded reports whether a read failed since the connection is gone:
+// the other side closed it, or the network gave it up. A read that ran into its
+// own deadline does not count.
+func connectionEnded(err error) bool {
+	var failed *net.OpError
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		(errors.As(err, &failed) && !errors.Is(err, os.ErrDeadlineExceeded))
+}
+
+// Unfinished reports whether the open stream has more of its block to give.
+func (br *BlockReader) Unfinished() bool {
+	return br.stream != nil && !br.closed && uint64(br.Offset) < br.Block.GetB().GetNumBytes()
+}
+
+// CanSkip reports whether Skip can go from one place in the file to the other.
+func (br *BlockReader) CanSkip(fileOldOffset, fileNewOffset int64) bool {
+	end := int64(br.Block.GetOffset() + br.Block.GetB().GetNumBytes())
+	return InReach(fileOldOffset, fileNewOffset) && fileNewOffset < end
+}
+
+// InReach reports whether a stream at one offset would skip to the other.
+func InReach(from, to int64) bool {
+	return to >= from && to-from <= maxSkip
+}
+
+// TakenUp tells the reader that its stream lay aside. The connection may have
+// ended meanwhile, which shows only once the bytes that its socket still holds
+// are read. A failure within them is not held against the datanode: Read dials
+// anew.
+func (br *BlockReader) TakenUp() {
+	br.forgiveTo = br.Offset + maxBuffered
 }
 
 // Close implements io.Closer.
