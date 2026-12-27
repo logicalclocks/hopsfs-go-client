@@ -106,7 +106,9 @@ type ClientOptions struct {
 
 	// Use SSL
 	TLS bool
-	// if TLS is set then also set the following parameters
+	// if TLS is set then also set the following parameters. They are used on
+	// namenode connections and on connections to an HTTPS KMS. The KMS
+	// certificate must be issued for the host name in the key provider address.
 	RootCABundle      string
 	ClientCertificate string
 	ClientKey         string
@@ -322,7 +324,7 @@ func newClientInt(options ClientOptions, nnAddresses []string, leaderAddress str
 		return nil, errors.New("cant create cookie jar")
 	}
 
-	httpClient := newKMSHTTPClient(jar, kmsTimeout(options.KMSTimeout))
+	httpClient := newKMSHTTPClient(jar, options)
 
 	c := &Client{namenode: namenodeConn, leaderNamenode: leaderConn, options: options, http: httpClient}
 
