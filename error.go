@@ -90,6 +90,8 @@ func unwrapHopsFSException(err error) string {
 				return illegalArgumentException
 			} else if strings.HasPrefix(message, notALeaderException) {
 				return notALeaderException
+			} else if isNameRefusedByCollation(message) {
+				return illegalArgumentException
 			}
 		} else {
 			return exception
@@ -97,6 +99,20 @@ func unwrapHopsFSException(err error) string {
 	}
 
 	return "Not a Remote HopsFS Exception"
+}
+
+// isNameRefusedByCollation recognises the namenode's refusal of a path with a
+// character its latin1_general_cs name column cannot hold
+// (NameNodeRpcServer.checkCollation), as older namenodes send it: a plain
+// IOException, which only its text tells apart. Namenodes with HABLE-467
+// send a HadoopIllegalArgumentException, mapped by class like the rest. The
+// text quotes the path, so the whole first line is matched, "confrom"
+// included: a path that holds a part of it must not turn another failure into
+// this one. A stack trace may follow the line.
+func isNameRefusedByCollation(message string) bool {
+	line, _, _ := strings.Cut(message, "\n")
+	return strings.HasPrefix(line, `File/Dir name "`) &&
+		strings.HasSuffix(line, `" does not confrom latin1_general_cs collation.`)
 }
 
 func interpretException(err error) error {

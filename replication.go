@@ -16,7 +16,7 @@ func (c *Client) SetReplication(name string, replication int16) (bool, error) {
 func setReplication(c *Client, name string, replication int16) (bool, error) {
 	_, err := c.getFileInfo(name)
 	if err != nil {
-		return false, &os.PathError{Op: "remove", Path: name, Err: err}
+		return false, &os.PathError{Op: "setReplication", Path: name, Err: interpretException(err)}
 	}
 
 	req := &hdfs.SetReplicationRequestProto{

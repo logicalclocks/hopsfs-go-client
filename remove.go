@@ -28,7 +28,7 @@ func (c *Client) RemoveAll(name string) error {
 func delete(c *Client, name string, recursive bool) error {
 	_, err := c.getFileInfo(name)
 	if err != nil {
-		return &os.PathError{"remove", name, err}
+		return &os.PathError{"remove", name, interpretException(err)}
 	}
 
 	req := &hdfs.DeleteRequestProto{
