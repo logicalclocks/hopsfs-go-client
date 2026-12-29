@@ -119,8 +119,9 @@ func (fi *FileInfo) ModificationTime() uint64 {
 	return fi.status.GetModificationTime()
 }
 
+// FileId returns the namenode's id of the file or directory, 0 when the namenode sent none.
 func (fi *FileInfo) FileId() uint64 {
-	return *fi.status.FileId
+	return fi.status.GetFileId()
 }
 
 func (fi *FileInfo) Length() uint64 {

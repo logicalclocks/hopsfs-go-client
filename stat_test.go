@@ -35,6 +35,11 @@ func TestFileInfoModeLeavesOutNamenodeFlags(t *testing.T) {
 	}
 }
 
+func TestFileInfoFileIdIsZeroWhenTheNamenodeSentNone(t *testing.T) {
+	assert.Equal(t, uint64(0), newFileInfo(&hdfs.HdfsFileStatusProto{}, "/f").FileId())
+	assert.Equal(t, uint64(42), newFileInfo(&hdfs.HdfsFileStatusProto{FileId: proto.Uint64(42)}, "/f").FileId())
+}
+
 func TestStat(t *testing.T) {
 	client := getClient(t)
 
