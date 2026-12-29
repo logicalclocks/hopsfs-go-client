@@ -686,8 +686,6 @@ func (f *FileWriter) GetPos() uint64 {
 	return f.pos
 }
 
-// FileId is the id that the namenode gave the file, or 0 if it gave none. The file keeps it when its
-// name goes to another file.
 func (f *FileWriter) FileId() uint64 {
 	if f.fileId == nil {
 		return 0
