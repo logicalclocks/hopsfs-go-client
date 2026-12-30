@@ -63,6 +63,49 @@ func TestWriteGoesOnBeforeTheFirstAck(t *testing.T) {
 	}
 }
 
+func TestWriteWaitsForAnAckAtMaxPacketsInQueue(t *testing.T) {
+	SetMaxPacketsInQueue(3)
+	defer SetMaxPacketsInQueue(defaultMaxPacketsInQueue)
+
+	client, datanode := net.Pipe()
+	defer datanode.Close()
+	defer client.Close()
+	go io.Copy(io.Discard, datanode)
+
+	// One more than the limit goes out: the ack reader holds the first
+	// packet's seqno off the queue while it waits for its ack.
+	s := newBlockWriteStream(client, 0)
+	_, err := s.Write(make([]byte, 4*outboundPacketSize))
+	require.NoError(t, err)
+
+	written := make(chan error, 1)
+	go func() {
+		_, err := s.Write(make([]byte, outboundPacketSize))
+		written <- err
+	}()
+
+	select {
+	case <-written:
+		t.Fatal("a fifth packet was sent with 4 waiting for an ack")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	ack, err := makePrefixedMessage(&hdfs.PipelineAckProto{
+		Seqno: proto.Int64(1),
+		Reply: []hdfs.Status{hdfs.Status_SUCCESS},
+	})
+	require.NoError(t, err)
+	_, err = datanode.Write(ack)
+	require.NoError(t, err)
+
+	select {
+	case err := <-written:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer still waits after the first packet was acked")
+	}
+}
+
 func locatedBlockForWrite(storageIDs []string) *hdfs.LocatedBlockProto {
 	locs := []*hdfs.DatanodeInfoProto{}
 	types := []hdfs.StorageTypeProto{}

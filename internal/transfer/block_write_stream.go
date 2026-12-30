@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,16 +21,33 @@ import (
 const (
 	outboundPacketSize = 65536
 	outboundChunkSize  = 512
-	maxPacketsInQueue  = 20 // 1.3 MB on the way: 25 MB/s for one file at a round trip of 44 ms
 	heartbeatSeqno     = -1
 	heartbeatInterval  = 30 * time.Second
+
+	// 1.3 MB on the way: 25 MB/s for one file at a round trip of 44 ms
+	defaultMaxPacketsInQueue = 20
 )
+
+// maxPacketsInQueue is how many packets a block writer sends before it waits
+// for an ack. It is one value for the whole process, read when a block is
+// opened.
+var maxPacketsInQueue atomic.Int32
+
+// SetMaxPacketsInQueue sets the limit for every block opened from now on, by
+// any client in the process. Zero or less leaves it as it is.
+func SetMaxPacketsInQueue(packets int) {
+	if packets > 0 {
+		maxPacketsInQueue.Store(int32(packets))
+	}
+}
 
 // heartbeatPacket is sent every 30 seconds to keep the stream alive. It's
 // always the same.
 var heartbeatPacket []byte
 
 func init() {
+	maxPacketsInQueue.Store(defaultMaxPacketsInQueue)
+
 	b, err := proto.Marshal(&hdfs.PacketHeaderProto{
 		OffsetInBlock:     proto.Int64(0),
 		Seqno:             proto.Int64(heartbeatSeqno),
@@ -92,7 +110,7 @@ func newBlockWriteStream(conn io.ReadWriter, offset int64) *blockWriteStream {
 		conn:       conn,
 		offset:     offset,
 		seqno:      1,
-		packets:    make(chan int, maxPacketsInQueue),
+		packets:    make(chan int, maxPacketsInQueue.Load()),
 		acksDone:   make(chan struct{}),
 		heartbeats: make(chan struct{}),
 	}

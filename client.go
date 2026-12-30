@@ -129,6 +129,16 @@ type ClientOptions struct {
 	// sets it from hadoop.security.kms.client.timeout, and with an invalid
 	// value every KMS call fails, as in the Java client.
 	KMSTimeout time.Duration
+	// MaxPacketsInFlight is how many packets of 64 KB a file being written
+	// sends to the datanode before it waits for an ack, as
+	// dfs.client.write.max-packets-in-flight is for the Java client; it is not
+	// read from the Hadoop configuration. One file is written at no more than
+	// this many packets for each round trip to the datanode, and a higher
+	// value leaves less of a shared line to other traffic. The limit is one
+	// value for the whole process: a client created with a positive value sets
+	// it for every client, and zero or less leaves it as it is, 20 unless a
+	// client set it. The Java client's default is 80.
+	MaxPacketsInFlight int
 
 	// skipSaslForPrivilegedDatanodePorts implements a strange edge case present
 	// in the official java client. If data.transfer.protection is set but not
@@ -280,6 +290,8 @@ func newClientInt(options ClientOptions, nnAddresses []string, leaderAddress str
 	}
 
 	dialFun := options.NamenodeDialFunc
+
+	transfer.SetMaxPacketsInQueue(options.MaxPacketsInFlight)
 
 	if options.TLS {
 		// make sure that the required paremeters are valid
