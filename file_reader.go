@@ -25,6 +25,7 @@ type FileReader struct {
 
 	blocks      []*hdfs.LocatedBlockProto
 	blockReader *transfer.BlockReader
+	cameBack    bool // the place that blockReader reads on from was left before
 	deadline    time.Time
 	offset      int64
 
@@ -201,16 +202,36 @@ func (f *FileReader) Seek(offset int64, whence int) (int64, error) {
 		// a read at the new offset.
 		err := f.blockReader.Skip(oldOffset, newOffset)
 		if err != nil {
-			// It isn't possible to skip forward in the current block, so reset such
-			// that we can reconnect at the new offset.
-			f.blockReader.Close()
+			// It isn't possible to skip forward in the current block, so leave
+			// the stream there: a program that reads the file at several places
+			// comes back to it.
+			f.client.options.StreamsAside.put(f, f.blockReader, oldOffset, f.cameBack)
 			f.blockReader = nil
-
 		}
+	}
+	if f.blockReader == nil {
+		f.takeUp(newOffset)
 	}
 
 	f.offset = off
 	return f.offset, nil
+}
+
+// takeUp goes on in a stream that was put aside a little before offset, if there
+// is one. Without it the next read dials a datanode.
+func (f *FileReader) takeUp(offset int64) {
+	stream, at := f.client.options.StreamsAside.take(f, offset)
+	if stream == nil {
+		f.cameBack = f.client.options.StreamsAside.cameBack(f, offset)
+		return
+	}
+	f.cameBack = true
+	stream.TakenUp()
+	if stream.SetDeadline(f.deadline) != nil || stream.Skip(at, offset) != nil {
+		stream.Close()
+		return
+	}
+	f.blockReader = stream
 }
 
 // Read implements io.Reader.
@@ -436,6 +457,7 @@ func (f *FileReader) Readdirnames(n int) ([]string, error) {
 // Close implements io.Closer.
 func (f *FileReader) Close() error {
 	f.closed = true
+	f.client.options.StreamsAside.drop(f)
 
 	if f.blockReader != nil {
 		return f.blockReader.Close()

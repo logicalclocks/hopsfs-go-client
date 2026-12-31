@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,6 +27,15 @@ type trackedConn struct {
 	closed          atomic.Bool
 	failWrite       bool
 	failSetDeadline bool
+	endsWith        error // what a read gets in place of io.EOF, if set
+}
+
+func (c *trackedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err == io.EOF && c.endsWith != nil {
+		err = c.endsWith
+	}
+	return n, err
 }
 
 func (c *trackedConn) Write(b []byte) (int, error) {
@@ -358,6 +369,78 @@ func TestSkipFailureClosesConnection(t *testing.T) {
 	assert.Error(t, br.Skip(10, 500))
 	require.Len(t, dn.conns, 1)
 	assert.True(t, dn.conns[0].closed.Load(), "the failed connection must be closed")
+}
+
+// brokenReply sends the first n bytes of the block, and ends the connection.
+func brokenReply(data []byte, n int) datanodeReply {
+	return func(conn net.Conn, req *hdfs.OpReadBlockProto) {
+		writeSuccess(conn, hdfs.ChecksumTypeProto_CHECKSUM_NULL, 0)
+		for off := 0; off < n; off += 1 << 16 {
+			writePacket(conn, uint64(off), data[off:off+1<<16], false)
+		}
+	}
+}
+
+func TestABreakWhileAsideIsForgiven(t *testing.T) {
+	data := make([]byte, 2*maxBuffered)
+	small := data[:1024]
+	failed := func(err error) error { return &net.OpError{Op: "read", Net: "tcp", Err: err} }
+	for name, c := range map[string]struct {
+		data  []byte
+		reply datanodeReply
+		ends  error
+		reads int // before the one that meets the fault
+		dials int
+	}{
+		"ended, within what the socket held": {data, brokenReply(data, 1<<16), nil, 1 << 16, 2},
+		"reset":                              {data, brokenReply(data, 1<<16), failed(syscall.ECONNRESET), 1 << 16, 2},
+		"timed out":                          {data, brokenReply(data, 1<<16), failed(syscall.ETIMEDOUT), 1 << 16, 2},
+		"no route":                           {data, brokenReply(data, 1<<16), failed(syscall.EHOSTUNREACH), 1 << 16, 2},
+		"the read's deadline":                {data, brokenReply(data, 1<<16), failed(os.ErrDeadlineExceeded), 1 << 16, 1},
+		"ended, long after":                  {data, brokenReply(data, maxBuffered+1<<16), nil, maxBuffered + 1<<16, 1},
+		"wrong checksum":                     {small, crcReply(small, 1), nil, 512, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dn := &fakeDatanode{replies: []datanodeReply{c.reply, dataReply(c.data)}}
+			br := &BlockReader{ClientName: "cl", Block: readBlock("", uint64(len(c.data)), 50010), DialFunc: dn.dial}
+			defer br.Close()
+
+			_, err := io.ReadFull(br, make([]byte, 1))
+			require.NoError(t, err)
+			dn.conns[0].endsWith = c.ends
+			br.TakenUp()
+			_, err = io.ReadFull(br, make([]byte, c.reads-1))
+			require.NoError(t, err)
+			_, err = br.Read(make([]byte, 1))
+			if c.dials == 2 {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err, "the block has no other location")
+			}
+			assert.Len(t, dn.dials(), c.dials)
+		})
+	}
+}
+
+// Only the stream that lay aside is forgiven, not the connection after it.
+func TestABreakAfterTheStreamThatLayAsideCounts(t *testing.T) {
+	data := make([]byte, 1<<18)
+	dn := &fakeDatanode{replies: []datanodeReply{crcReply(data, 1), truncatedPacket, dataReply(data)}}
+	br := &BlockReader{ClientName: "cl", Block: readBlock("", uint64(len(data)), 50010, 50011), DialFunc: dn.dial}
+	defer br.Close()
+
+	_, err := io.ReadFull(br, make([]byte, 1))
+	require.NoError(t, err)
+	br.TakenUp()
+	_, err = io.ReadFull(br, make([]byte, testChunkSize))
+	assert.Error(t, err, "both locations failed")
+	assert.Len(t, dn.dials(), 2)
+}
+
+// truncatedPacket ends the connection in the header of its first packet.
+func truncatedPacket(conn net.Conn, req *hdfs.OpReadBlockProto) {
+	writeSuccess(conn, hdfs.ChecksumTypeProto_CHECKSUM_NULL, req.GetOffset())
+	conn.Write([]byte{0, 0, 0})
 }
 
 // A DataNode whose read ends before the block does fails the read, which

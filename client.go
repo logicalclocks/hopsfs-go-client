@@ -48,6 +48,8 @@ type Client struct {
 	encryptionKey     *hdfs.DataEncryptionKeyProto
 
 	http *http.Client
+
+	closed bool // guarded by options.StreamsAside
 }
 
 // ClientOptions represents the configurable options for a client.
@@ -129,6 +131,11 @@ type ClientOptions struct {
 	// sets it from hadoop.security.kms.client.timeout, and with an invalid
 	// value every KMS call fails, as in the Java client.
 	KMSTimeout time.Duration
+	// Keeps the datanode connections of places that a reader comes back to, for
+	// programs that read one file at several places in turn. Clients that are
+	// given the same one share its bound. Nil keeps none: a Seek away from the
+	// place of the last read closes the connection.
+	StreamsAside *StreamsAside
 
 	// skipSaslForPrivilegedDatanodePorts implements a strange edge case present
 	// in the official java client. If data.transfer.protection is set but not
@@ -544,6 +551,7 @@ func (c *Client) executeWithLeaderFallback(method string, req proto.Message, res
 
 // Close terminates all underlying socket connections to remote server.
 func (c *Client) Close() error {
+	c.options.StreamsAside.closeClient(c)
 	if c.http != nil {
 		c.http.CloseIdleConnections()
 	}
