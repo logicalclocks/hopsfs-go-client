@@ -57,6 +57,12 @@ func (d *SaslDialer) DialContext(ctx context.Context, network, addr string) (net
 
 	}
 
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
 	wrapped, err := d.wrapDatanodeConn(conn)
 	if err != nil {
 		conn.Close()
